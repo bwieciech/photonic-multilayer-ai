@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photonic-multilayer-ai"
+version = "0.1.0"
+description = "Physics-verified inverse design of photonic multilayer stacks with PyTorch"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE", "licenses/*.txt"]
+authors = [{name = "Bartosz Wieciech"}]
+dependencies = [
+    "torch==2.5.1",
+    "tensordict==0.6.2",
+    "numpy==1.26.4",
+    "h5py==3.12.1",
+    "scipy==1.13.1",
+    "pandas==2.2.3",
+    "einops==0.8.1",
+    "faiss-cpu==1.12.0",
+    "tqdm==4.67.1",
+]
+
+[project.optional-dependencies]
+test = ["tmm==0.2.0"]
+
+[project.urls]
+Repository = "https://github.com/bwieciech/photonic-multilayer-ai"
+
+[project.scripts]
+multilayer-design = "multilayerai.scripts.design_target:main"
+multilayer-download-indices = "multilayerai.scripts.download_refractive_indices:main"
+multilayer-generate-static = "multilayerai.scripts.generate_static_dataset:main"
+multilayer-generate-targets = "multilayerai.scripts.generate_target_dataset:cli"
+multilayer-train = "multilayerai.scripts.train_transformer_inverse_designer:main"
+multilayer-train-predictor = "multilayerai.scripts.train_rta_predictor_model:main"
+multilayer-evaluate = "multilayerai.scripts.evaluate_inverse_designer_checkpoint:main"
+multilayer-finetune = "multilayerai.scripts.finetune_on_target:cli"
+
+[tool.setuptools.packages.find]
+include = ["multilayerai", "multilayerai.*"]
+namespaces = false

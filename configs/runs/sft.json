@@ -1,0 +1,18 @@
+{
+  "dataset_path": "data/static/dataset.hdf5",
+  "refractive_indices_dir": "data/refractive_indices",
+  "output_path": "runs/sft",
+  "training_method": "sft",
+  "seed": 42,
+  "num_epochs": 1,
+  "learning_rate": 0.002,
+  "train_batch_size": 8,
+  "eval_batch_size": 8,
+  "num_workers": 0,
+  "cache_data": true,
+  "embedding_size": 32,
+  "decoder_ff_hidden_dim": 64,
+  "decoder_num_heads": 4,
+  "num_decoder_blocks": 1,
+  "max_seq_len": 23
+}

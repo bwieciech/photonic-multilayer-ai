@@ -1,0 +1,898 @@
+import math
+from typing import Any, Literal, Optional, Tuple, Union
+
+import einops
+import torch
+import torch.nn.functional as torch_functional
+from torch import Tensor
+from numpy.typing import NDArray
+
+from multilayerai.activation import DEFAULT_ACTIVATION, get_activation_instance
+from multilayerai.model.abstract_inverse_designer import (
+    AbstractInverseDesigner,
+    InverseDesignerDecodeOutput,
+    InverseDesignerStepOutput,
+)
+from multilayerai.model.layers import Linear, Embedding, SinusoidalPositionalEncoding
+from multilayerai.model.transformer.blocks.decoder import DecoderBlock
+from multilayerai.model.transformer.blocks.encoder import EncoderBlock
+from multilayerai.utils.inverse_designer_action_mask import (
+    build_inverse_designer_decode_step_action_mask,
+)
+
+
+class TransformerInverseDesigner(AbstractInverseDesigner):
+    @staticmethod
+    def _validate_rta_encoder_configuration(
+        embedding_size: int,
+        num_encoder_blocks: Optional[int],
+        encoder_num_heads: Optional[int],
+        encoder_ff_hidden_dim: Optional[int],
+    ) -> Tuple[int, Optional[int], Optional[int]]:
+        validated_num_encoder_blocks = num_encoder_blocks or 0
+        if validated_num_encoder_blocks < 0:
+            raise ValueError("num_encoder_blocks must be >= 0.")
+        if validated_num_encoder_blocks == 0:
+            return validated_num_encoder_blocks, None, None
+        if encoder_num_heads is None or encoder_num_heads <= 0:
+            raise ValueError("encoder_num_heads must be > 0 when encoder is enabled.")
+        if encoder_ff_hidden_dim is None or encoder_ff_hidden_dim <= 0:
+            raise ValueError(
+                "encoder_ff_hidden_dim must be > 0 when encoder is enabled."
+            )
+        if embedding_size % encoder_num_heads != 0:
+            raise ValueError("embedding_size must be divisible by encoder_num_heads.")
+        return (
+            int(validated_num_encoder_blocks),
+            int(encoder_num_heads),
+            int(encoder_ff_hidden_dim),
+        )
+
+    def __init__(
+        self,
+        num_tokens: int,
+        embedding_size: int,
+        padding_token_idx: int,
+        start_of_structure_token_idx: int,
+        end_of_structure_idx: int,
+        air_material_idx: int,
+        decoder_num_heads: int,
+        decoder_ff_hidden_dim: int,
+        num_decoder_blocks: int,
+        num_wavelengths: int,
+        is_fan: bool,
+        fan_p_ratio: Optional[float],
+        rta_mean: Union[Tensor, NDArray[Any]],
+        rta_std: Union[Tensor, NDArray[Any]],
+        thickness_mean: Union[Tensor, float],
+        thickness_std: Union[Tensor, float],
+        t_min_um: float,
+        t_max_um: float,
+        max_seq_len: int = 32,
+        activation: str = DEFAULT_ACTIVATION,
+        use_layer_norm: bool = True,
+        transformer_norm_style: Literal["post", "pre"] = "post",
+        num_encoder_blocks: Optional[int] = 0,
+        encoder_num_heads: Optional[int] = None,
+        encoder_ff_hidden_dim: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+
+        self.num_tokens = num_tokens
+        self.padding_token_idx = padding_token_idx
+        self.start_of_structure_token_idx = start_of_structure_token_idx
+        self.end_of_structure_idx = end_of_structure_idx
+        self.air_material_idx = air_material_idx
+        self.decoder_num_heads = decoder_num_heads
+        self.decoder_ff_hidden_dim = decoder_ff_hidden_dim
+        self.embedding_size = embedding_size
+        self.max_seq_len = max_seq_len
+        if transformer_norm_style not in {"post", "pre"}:
+            raise ValueError("transformer_norm_style must be 'post' or 'pre'.")
+        self.transformer_norm_style = transformer_norm_style
+        self.register_buffer("rta_mean", torch.as_tensor(rta_mean, dtype=torch.float32))
+        self.register_buffer("rta_std", torch.as_tensor(rta_std, dtype=torch.float32))
+        self.register_buffer(
+            "thickness_mean", torch.as_tensor(thickness_mean, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "thickness_std", torch.as_tensor(thickness_std, dtype=torch.float32)
+        )
+        self.register_buffer("t_min_um", torch.as_tensor(t_min_um, dtype=torch.float32))
+        self.register_buffer("t_max_um", torch.as_tensor(t_max_um, dtype=torch.float32))
+        self.mu_minimum_epsilon: float = 1e-6
+        self.kappa_floor: float = 1e-3
+        self.kappa_maximum: float = math.exp(10.0)
+        self.normalization_epsilon: float = 1e-8
+        self.normalized_thickness_epsilon: float = 1e-6
+
+        self.rta_encoder = Linear(3, embedding_size)
+        self.rta_positional_encoder = SinusoidalPositionalEncoding(
+            num_wavelengths, embedding_size=3
+        )
+        (
+            self.num_encoder_blocks,
+            self.encoder_num_heads,
+            self.encoder_ff_hidden_dim,
+        ) = self._validate_rta_encoder_configuration(
+            embedding_size=embedding_size,
+            num_encoder_blocks=num_encoder_blocks,
+            encoder_num_heads=encoder_num_heads,
+            encoder_ff_hidden_dim=encoder_ff_hidden_dim,
+        )
+        if self.num_encoder_blocks == 0:
+            self.rta_encoder_blocks = torch.nn.ModuleList()
+        else:
+            self.rta_encoder_blocks = torch.nn.ModuleList(
+                [
+                    EncoderBlock(
+                        embedding_size,
+                        embedding_size,
+                        self.encoder_num_heads,
+                        self.encoder_ff_hidden_dim,
+                        activation,
+                        is_fan,
+                        fan_p_ratio,
+                        use_layer_norm,
+                        transformer_norm_style,
+                    )
+                    for _ in range(self.num_encoder_blocks)
+                ]
+            )
+
+        self.material_embeddings = Embedding(num_tokens, embedding_size)
+        self.thickness_encoder = Linear(1, embedding_size)
+        self.positional_encoder = SinusoidalPositionalEncoding(
+            max_seq_len, embedding_size
+        )
+
+        self.decoder_blocks = torch.nn.ModuleList(
+            [
+                DecoderBlock(
+                    embedding_size,
+                    embedding_size,
+                    decoder_num_heads,
+                    decoder_ff_hidden_dim,
+                    activation,
+                    is_fan,
+                    fan_p_ratio,
+                    use_layer_norm,
+                    transformer_norm_style,
+                )
+                for _ in range(num_decoder_blocks)
+            ]
+        )
+
+        self.material_output_head = torch.nn.Sequential(
+            Linear(embedding_size, decoder_ff_hidden_dim),
+            get_activation_instance(activation),
+            Linear(decoder_ff_hidden_dim, num_tokens),
+        )
+
+        self.thickness_output_head = torch.nn.Sequential(
+            Linear(embedding_size, decoder_ff_hidden_dim),
+            get_activation_instance(activation),
+            Linear(
+                decoder_ff_hidden_dim, 2 * num_tokens
+            ),  # Beta distribution params for each material
+        )
+        self.value_head = torch.nn.Sequential(
+            Linear(embedding_size, decoder_ff_hidden_dim),
+            get_activation_instance(activation),
+            Linear(decoder_ff_hidden_dim, 1),
+        )
+
+    def forward(
+        self,
+        rta_targets: Tensor,
+        current_materials: Tensor,
+        current_thicknesses: Tensor,
+        action_mask: Optional[Tensor] = None,
+    ) -> InverseDesignerStepOutput:
+        normalized_rta_targets = self._normalize_rta_targets(rta_targets)
+        context = self._encode_rta_context(normalized_rta_targets)
+        batch_size, seq_len = current_materials.shape
+
+        material_embeddings = self.material_embeddings(current_materials)
+        normalized_thicknesses = self._normalize_thicknesses(current_thicknesses)
+        thickness_encoding = self.thickness_encoder(
+            normalized_thicknesses.unsqueeze(-1).float()
+        )
+        x = self.positional_encoder(material_embeddings) + thickness_encoding
+
+        padding_attn_mask = self._create_padding_mask(current_materials)
+        for decoder_block in self.decoder_blocks:
+            x = decoder_block(x, context, padding_attn_mask)
+
+        material_logits = self.material_output_head(x)
+        material_logits[..., self.padding_token_idx] = -torch.inf
+        material_logits[..., self.start_of_structure_token_idx] = -torch.inf
+
+        if action_mask is not None:
+            if action_mask.ndim == 2:
+                action_mask = action_mask.unsqueeze(1)
+            material_logits = material_logits.masked_fill(action_mask == 0, -torch.inf)
+
+        thick_raw = self.thickness_output_head(x).view(
+            batch_size, seq_len, self.num_tokens, 2
+        )
+        thickness_mu, thickness_kappa = self._map_thickness_head_outputs(thick_raw)
+        value = self.value_head(x)
+        return InverseDesignerStepOutput(
+            material_logits=material_logits,
+            thickness_mu=thickness_mu,
+            thickness_kappa=thickness_kappa,
+            value=value,
+            batch_size=[batch_size, seq_len],
+        )
+
+    @torch.no_grad()
+    def decode(
+        self,
+        rta_targets: torch.Tensor,
+        greedy: bool,
+        max_steps: int,
+        num_samples: int = 1,
+    ) -> InverseDesignerDecodeOutput:
+        if greedy:
+            num_samples = 1
+        batch_size = int(rta_targets.shape[0])
+        device = rta_targets.device
+        rta_targets_expanded = self._expand_targets(rta_targets, num_samples)
+        total_samples = int(rta_targets_expanded.shape[0])
+        (
+            current_materials,
+            current_thicknesses,
+            materials_out,
+            thicknesses_state_out,
+            log_prob_mat_out,
+            log_prob_thick_state_out,
+            entropy_mat_out,
+            entropy_thick_expected_out,
+            eos_positions,
+            finished,
+        ) = self._initialize_decode_buffers(total_samples, max_steps, device)
+        min_eos_step = 3
+
+        for step_idx in range(max_steps):
+            if finished.all():
+                break
+            (
+                sampled_materials,
+                thickness_values,
+                step_log_prob_mat,
+                log_prob_thick_state,
+                entropy_mat,
+                entropy_thick_expected,
+                eos_mask,
+                active_mask,
+            ) = self._decode_step_outputs(
+                rta_targets=rta_targets_expanded,
+                current_materials=current_materials,
+                current_thicknesses=current_thicknesses,
+                step_idx=step_idx,
+                greedy=greedy,
+                min_eos_step=min_eos_step,
+                finished=finished,
+            )
+            self._store_decode_step_outputs(
+                materials_out=materials_out,
+                thicknesses_state_out=thicknesses_state_out,
+                log_prob_mat_out=log_prob_mat_out,
+                log_prob_thick_state_out=log_prob_thick_state_out,
+                entropy_mat_out=entropy_mat_out,
+                entropy_thick_expected_out=entropy_thick_expected_out,
+                step_idx=step_idx,
+                sampled_materials=sampled_materials,
+                thickness_values=thickness_values,
+                log_prob_mat=step_log_prob_mat,
+                log_prob_thick=log_prob_thick_state,
+                entropy_mat=entropy_mat,
+                entropy_thick=entropy_thick_expected,
+            )
+            current_materials, current_thicknesses = self._append_decode_state(
+                current_materials=current_materials,
+                current_thicknesses=current_thicknesses,
+                sampled_materials=sampled_materials,
+                thickness_values=thickness_values,
+                active_mask=active_mask,
+            )
+
+            if eos_mask.any():
+                eos_positions = torch.where(
+                    eos_mask, torch.full_like(eos_positions, step_idx), eos_positions
+                )
+            finished = finished | eos_mask
+
+        return self._finalize_decode_outputs(
+            batch_size=batch_size,
+            num_samples=num_samples,
+            max_steps=max_steps,
+            device=device,
+            materials_out=materials_out,
+            thicknesses_state_out=thicknesses_state_out,
+            log_prob_mat_out=log_prob_mat_out,
+            log_prob_thick_state_out=log_prob_thick_state_out,
+            entropy_mat_out=entropy_mat_out,
+            entropy_thick_expected_out=entropy_thick_expected_out,
+            eos_positions=eos_positions,
+        )
+
+    def _expand_targets(self, rta_targets: Tensor, num_samples: int) -> Tensor:
+        batch_size = int(rta_targets.shape[0])
+        expanded = rta_targets.unsqueeze(1).expand(
+            batch_size, num_samples, *rta_targets.shape[1:]
+        )
+        return expanded.reshape(batch_size * num_samples, *rta_targets.shape[1:])
+
+    def _initialize_decode_buffers(
+        self, total_samples: int, max_steps: int, device: torch.device
+    ) -> Tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    ]:
+        current_materials = torch.full(
+            (total_samples, 1),
+            self.start_of_structure_token_idx,
+            dtype=torch.long,
+            device=device,
+        )
+        boundary_thickness = ((self.t_min_um + self.t_max_um) * 0.5).to(device=device)
+        current_thicknesses = (
+            torch.ones((total_samples, 1), dtype=torch.float32, device=device)
+            * boundary_thickness
+        )
+        materials_out = torch.full(
+            (total_samples, max_steps),
+            self.padding_token_idx,
+            dtype=torch.long,
+            device=device,
+        )
+        thicknesses_state_out = torch.zeros(
+            (total_samples, max_steps), dtype=torch.float32, device=device
+        )
+        log_prob_mat_out = torch.zeros(
+            (total_samples, max_steps), dtype=torch.float32, device=device
+        )
+        log_prob_thick_state_out = torch.zeros(
+            (total_samples, max_steps), dtype=torch.float32, device=device
+        )
+        entropy_mat_out = torch.zeros(
+            (total_samples, max_steps), dtype=torch.float32, device=device
+        )
+        entropy_thick_expected_out = torch.zeros(
+            (total_samples, max_steps), dtype=torch.float32, device=device
+        )
+        eos_positions = torch.full(
+            (total_samples,), -1, dtype=torch.long, device=device
+        )
+        finished = torch.zeros((total_samples,), dtype=torch.bool, device=device)
+        return (
+            current_materials,
+            current_thicknesses,
+            materials_out,
+            thicknesses_state_out,
+            log_prob_mat_out,
+            log_prob_thick_state_out,
+            entropy_mat_out,
+            entropy_thick_expected_out,
+            eos_positions,
+            finished,
+        )
+
+    def _decode_step_outputs(
+        self,
+        rta_targets: Tensor,
+        current_materials: Tensor,
+        current_thicknesses: Tensor,
+        step_idx: int,
+        greedy: bool,
+        min_eos_step: int,
+        finished: Tensor,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        total_samples = int(rta_targets.shape[0])
+        device = rta_targets.device
+        previous_material = current_materials[:, -1]
+        action_mask = self._build_action_mask(
+            step_idx,
+            total_samples,
+            device,
+            min_eos_step,
+            previous_material=previous_material,
+        )
+        step_output = self.forward(
+            rta_targets=rta_targets,
+            current_materials=current_materials,
+            current_thicknesses=current_thicknesses,
+            action_mask=action_mask,
+        )
+        step_logits = step_output.material_logits[:, -1, :]
+        (
+            sampled_materials,
+            step_log_prob_mat,
+            entropy_mat,
+            probs,
+            active_mask,
+        ) = self._sample_material_step(step_logits, finished, greedy)
+        thickness_values, log_prob_thick, entropy_thick = self._sample_thickness_step(
+            step_output=step_output,
+            sampled_materials=sampled_materials,
+            probs=probs,
+            step_idx=step_idx,
+            greedy=greedy,
+            active_mask=active_mask,
+        )
+        eos_mask = active_mask & (sampled_materials == self.end_of_structure_idx)
+        return (
+            sampled_materials,
+            thickness_values,
+            step_log_prob_mat,
+            log_prob_thick,
+            entropy_mat,
+            entropy_thick,
+            eos_mask,
+            active_mask,
+        )
+
+    def _sample_material_step(
+        self, step_logits: Tensor, finished: Tensor, greedy: bool
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        log_probs, probs, entropy_mat = self._compute_material_distribution_stats(
+            step_logits
+        )
+        sampled_materials = self._sample_material_indices(step_logits, greedy)
+        active_mask = ~finished
+        sampled_materials = torch.where(
+            active_mask,
+            sampled_materials,
+            torch.full_like(sampled_materials, self.padding_token_idx),
+        )
+        step_log_prob_mat = log_probs.gather(
+            -1, sampled_materials.unsqueeze(-1)
+        ).squeeze(-1)
+        step_log_prob_mat = torch.where(
+            active_mask, step_log_prob_mat, torch.zeros_like(step_log_prob_mat)
+        )
+        entropy_mat = torch.where(
+            active_mask, entropy_mat, torch.zeros_like(entropy_mat)
+        )
+        return sampled_materials, step_log_prob_mat, entropy_mat, probs, active_mask
+
+    def _sample_thickness_step(
+        self,
+        step_output: InverseDesignerStepOutput,
+        sampled_materials: Tensor,
+        probs: Tensor,
+        step_idx: int,
+        greedy: bool,
+        active_mask: Tensor,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        thickness_mu = self._gather_params(
+            step_output.thickness_mu[:, -1, :], sampled_materials
+        )
+        thickness_kappa = self._gather_params(
+            step_output.thickness_kappa[:, -1, :], sampled_materials
+        )
+        thickness_values, log_prob_thick = self._sample_thickness_values(
+            thickness_mu, thickness_kappa, greedy
+        )
+        thickness_token_mask = self._build_thickness_token_mask(
+            step_idx, probs.shape, probs.device, probs.dtype
+        )
+        thickness_entropy = self._compute_expected_thickness_entropy(
+            thickness_mu_all=step_output.thickness_mu[:, -1, :],
+            thickness_kappa_all=step_output.thickness_kappa[:, -1, :],
+            probs=probs,
+            thickness_token_mask=thickness_token_mask,
+        )
+        is_special = (
+            (sampled_materials == self.start_of_structure_token_idx)
+            | (sampled_materials == self.end_of_structure_idx)
+            | (sampled_materials == self.padding_token_idx)
+        )
+        thickness_mask = active_mask & ~is_special
+        if step_idx == 0:
+            boundary_thickness = ((self.t_min_um + self.t_max_um) * 0.5).to(
+                device=thickness_values.device
+            )
+            thickness_values = torch.where(
+                active_mask,
+                torch.ones_like(thickness_values) * boundary_thickness,
+                torch.zeros_like(thickness_values),
+            )
+            log_prob_thick = torch.zeros_like(log_prob_thick)
+        else:
+            thickness_values = torch.where(
+                thickness_mask, thickness_values, torch.zeros_like(thickness_values)
+            )
+            log_prob_thick = torch.where(
+                thickness_mask, log_prob_thick, torch.zeros_like(log_prob_thick)
+            )
+        entropy_thick = torch.where(
+            active_mask, thickness_entropy, torch.zeros_like(thickness_entropy)
+        )
+        return thickness_values, log_prob_thick, entropy_thick
+
+    def _store_decode_step_outputs(
+        self,
+        materials_out: Tensor,
+        thicknesses_state_out: Tensor,
+        log_prob_mat_out: Tensor,
+        log_prob_thick_state_out: Tensor,
+        entropy_mat_out: Tensor,
+        entropy_thick_expected_out: Tensor,
+        step_idx: int,
+        sampled_materials: Tensor,
+        thickness_values: Tensor,
+        log_prob_mat: Tensor,
+        log_prob_thick: Tensor,
+        entropy_mat: Tensor,
+        entropy_thick: Tensor,
+    ) -> None:
+        materials_out[:, step_idx] = sampled_materials
+        thicknesses_state_out[:, step_idx] = thickness_values
+        log_prob_mat_out[:, step_idx] = log_prob_mat
+        log_prob_thick_state_out[:, step_idx] = log_prob_thick
+        entropy_mat_out[:, step_idx] = entropy_mat
+        entropy_thick_expected_out[:, step_idx] = entropy_thick
+
+    def _append_decode_state(
+        self,
+        current_materials: Tensor,
+        current_thicknesses: Tensor,
+        sampled_materials: Tensor,
+        thickness_values: Tensor,
+        active_mask: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        next_materials = torch.where(
+            active_mask,
+            sampled_materials,
+            torch.full_like(sampled_materials, self.padding_token_idx),
+        )
+        next_thicknesses = torch.where(
+            active_mask, thickness_values, torch.zeros_like(thickness_values)
+        )
+        current_materials = torch.cat(
+            [current_materials, next_materials.unsqueeze(-1)], dim=1
+        )
+        current_thicknesses = torch.cat(
+            [current_thicknesses, next_thicknesses.unsqueeze(-1)], dim=1
+        )
+        return current_materials, current_thicknesses
+
+    def _finalize_decode_outputs(
+        self,
+        batch_size: int,
+        num_samples: int,
+        max_steps: int,
+        device: torch.device,
+        materials_out: Tensor,
+        thicknesses_state_out: Tensor,
+        log_prob_mat_out: Tensor,
+        log_prob_thick_state_out: Tensor,
+        entropy_mat_out: Tensor,
+        entropy_thick_expected_out: Tensor,
+        eos_positions: Tensor,
+    ) -> InverseDesignerDecodeOutput:
+        step_positions = torch.arange(max_steps, device=device).unsqueeze(0)
+        has_eos = eos_positions >= 0
+        valid_steps = step_positions <= eos_positions.unsqueeze(1)
+        sequence_ok = self._compute_sequence_validity_mask(materials_out, eos_positions)
+        is_valid_out = valid_steps & has_eos.unsqueeze(1) & sequence_ok.unsqueeze(1)
+        state_step_mask = materials_out != self.padding_token_idx
+
+        log_prob_thick_state_out = torch.where(
+            state_step_mask,
+            log_prob_thick_state_out,
+            torch.zeros_like(log_prob_thick_state_out),
+        )
+        entropy_thick_expected_out = torch.where(
+            state_step_mask,
+            entropy_thick_expected_out,
+            torch.zeros_like(entropy_thick_expected_out),
+        )
+        entropy_mat_out = torch.where(
+            state_step_mask, entropy_mat_out, torch.zeros_like(entropy_mat_out)
+        )
+        log_prob_mat_out = torch.where(
+            state_step_mask, log_prob_mat_out, torch.zeros_like(log_prob_mat_out)
+        )
+
+        thick_relevant = self._compute_thickness_relevance_mask(
+            materials_out, eos_positions
+        )
+        thick_relevant = thick_relevant & sequence_ok.unsqueeze(1)
+        thicknesses_out = torch.where(
+            thick_relevant,
+            thicknesses_state_out,
+            torch.zeros_like(thicknesses_state_out),
+        )
+        log_prob_thick_out = torch.where(
+            thick_relevant,
+            log_prob_thick_state_out,
+            torch.zeros_like(log_prob_thick_state_out),
+        )
+        entropy_thick_out = torch.where(
+            thick_relevant,
+            entropy_thick_expected_out,
+            torch.zeros_like(entropy_thick_expected_out),
+        )
+        entropy_out = entropy_mat_out + entropy_thick_out
+        entropy_state_out = entropy_mat_out + entropy_thick_expected_out
+
+        materials_out = materials_out.view(batch_size, num_samples, max_steps)
+        thicknesses_out = thicknesses_out.view(batch_size, num_samples, max_steps)
+        thicknesses_state_out = thicknesses_state_out.view(
+            batch_size, num_samples, max_steps
+        )
+        log_prob_mat_out = log_prob_mat_out.view(batch_size, num_samples, max_steps)
+        log_prob_thick_out = log_prob_thick_out.view(batch_size, num_samples, max_steps)
+        log_prob_thick_state_out = log_prob_thick_state_out.view(
+            batch_size, num_samples, max_steps
+        )
+        entropy_out = entropy_out.view(batch_size, num_samples, max_steps)
+        entropy_state_out = entropy_state_out.view(batch_size, num_samples, max_steps)
+        is_valid_out = is_valid_out.float().view(batch_size, num_samples, max_steps)
+
+        return InverseDesignerDecodeOutput(
+            materials=materials_out,
+            thicknesses=thicknesses_out,
+            thicknesses_state=thicknesses_state_out,
+            log_prob_mat=log_prob_mat_out,
+            log_prob_thick=log_prob_thick_out,
+            log_prob_thick_state=log_prob_thick_state_out,
+            entropy=entropy_out,
+            entropy_state=entropy_state_out,
+            is_valid=is_valid_out,
+            batch_size=[batch_size, num_samples, max_steps],
+        )
+
+    def _compute_sequence_validity_mask(
+        self, materials: Tensor, eos_positions: Tensor
+    ) -> Tensor:
+        has_eos = eos_positions >= 0
+        pred_exists = eos_positions > 0
+        predecessor_indices = (eos_positions - 1).clamp(min=0)
+        batch_indices = torch.arange(materials.shape[0], device=materials.device)
+        pred_tokens = materials[batch_indices, predecessor_indices]
+        pred_is_material = (
+            (pred_tokens != self.padding_token_idx)
+            & (pred_tokens != self.start_of_structure_token_idx)
+            & (pred_tokens != self.end_of_structure_idx)
+        )
+        return has_eos & pred_exists & pred_is_material
+
+    def _compute_thickness_relevance_mask(
+        self, materials: Tensor, eos_positions: Tensor
+    ) -> Tensor:
+        step_positions = torch.arange(
+            materials.shape[1], device=materials.device
+        ).unsqueeze(0)
+        has_eos = eos_positions >= 0
+        valid_steps = step_positions <= eos_positions.unsqueeze(1)
+        valid_steps = valid_steps & has_eos.unsqueeze(1)
+        next_materials = torch.full_like(materials, self.padding_token_idx)
+        next_materials[:, :-1] = materials[:, 1:]
+        thick_relevant = valid_steps
+        thick_relevant &= step_positions > 0
+        thick_relevant &= materials != self.padding_token_idx
+        thick_relevant &= materials != self.start_of_structure_token_idx
+        thick_relevant &= materials != self.end_of_structure_idx
+        thick_relevant &= next_materials != self.end_of_structure_idx
+        return thick_relevant
+
+    def _build_action_mask(
+        self,
+        step_idx: int,
+        batch_size: int,
+        device: torch.device,
+        min_eos_step: int,
+        previous_material: Optional[Tensor] = None,
+    ) -> Tensor:
+        if previous_material is None:
+            previous_material = torch.full(
+                (batch_size,),
+                self.start_of_structure_token_idx,
+                dtype=torch.long,
+                device=device,
+            )
+        return build_inverse_designer_decode_step_action_mask(
+            step_idx=step_idx,
+            previous_material=previous_material,
+            num_tokens=self.num_tokens,
+            padding_idx=self.padding_token_idx,
+            start_of_structure_idx=self.start_of_structure_token_idx,
+            end_of_structure_idx=self.end_of_structure_idx,
+            air_material_idx=self.air_material_idx,
+            min_eos_step=min_eos_step,
+            dtype=torch.float32,
+        )
+
+    def _build_thickness_token_mask(
+        self,
+        step_idx: int,
+        shape: torch.Size,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        mask = torch.ones(shape, dtype=dtype, device=device)
+        mask[:, self.start_of_structure_token_idx] = 0.0
+        mask[:, self.end_of_structure_idx] = 0.0
+        mask[:, self.padding_token_idx] = 0.0
+        if step_idx == 0:
+            mask = torch.zeros_like(mask)
+        return mask
+
+    def _compute_expected_thickness_entropy(
+        self,
+        thickness_mu_all: Tensor,
+        thickness_kappa_all: Tensor,
+        probs: Tensor,
+        thickness_token_mask: Tensor,
+    ) -> Tensor:
+        alpha = thickness_mu_all * thickness_kappa_all
+        beta = (1.0 - thickness_mu_all) * thickness_kappa_all
+        beta_entropy = self._compute_beta_entropy(alpha, beta)
+        return torch.sum(probs * beta_entropy * thickness_token_mask, dim=-1)
+
+    @staticmethod
+    def _compute_material_distribution_stats(
+        logits: Tensor,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        log_probs = torch_functional.log_softmax(logits, dim=-1)
+        probs = torch.exp(log_probs)
+        entropy = -torch.sum(
+            torch.where(probs > 0, probs * log_probs, torch.zeros_like(log_probs)),
+            dim=-1,
+        )
+        return log_probs, probs, entropy
+
+    @staticmethod
+    def _sample_material_indices(logits: Tensor, greedy: bool) -> Tensor:
+        if greedy:
+            return torch.argmax(logits, dim=-1)
+        return torch.distributions.Categorical(logits=logits).sample()
+
+    def _sample_thickness_values(
+        self, thickness_mu: Tensor, thickness_kappa: Tensor, greedy: bool
+    ) -> Tuple[Tensor, Tensor]:
+        alpha = thickness_mu * thickness_kappa
+        beta = (1.0 - thickness_mu) * thickness_kappa
+        if greedy:
+            normalized_thickness = thickness_mu
+        else:
+            normalized_thickness = torch.distributions.Beta(alpha, beta).sample()
+        normalized_thickness = torch.clamp(
+            normalized_thickness,
+            min=self.normalized_thickness_epsilon,
+            max=1.0 - self.normalized_thickness_epsilon,
+        )
+        thickness = self.t_min_um + normalized_thickness * (
+            self.t_max_um - self.t_min_um
+        )
+        log_prob = self._compute_beta_log_prob_physical(thickness, alpha, beta)
+        return thickness, log_prob
+
+    def _create_padding_mask(self, materials: Tensor) -> Tensor:
+        input_padding_arr = torch.where(
+            materials == self.padding_token_idx, -torch.inf, 0
+        )
+        mask = input_padding_arr.unsqueeze(1).expand(-1, input_padding_arr.size(1), -1)
+        return einops.repeat(
+            mask,
+            "batch pos_from pos_to -> batch num_heads pos_from pos_to",
+            num_heads=self.decoder_num_heads,
+        )
+
+    def _encode_rta_context_pre(self, rta_targets: Tensor) -> Tensor:
+        if rta_targets.ndim != 3 or rta_targets.shape[-1] != 3:
+            raise ValueError(f"Invalid RTA shape: {rta_targets.shape}")
+        rta_targets_with_pos = self.rta_positional_encoder(rta_targets)
+        return self.rta_encoder(rta_targets_with_pos)
+
+    def _encode_rta_context(self, rta_targets: Tensor) -> Tensor:
+        context = self._encode_rta_context_pre(rta_targets)
+        if len(self.rta_encoder_blocks) == 0:
+            return context
+        encoder_mask = self._create_rta_encoder_attention_mask(context)
+        for encoder_block in self.rta_encoder_blocks:
+            context = encoder_block(context, padding_mask=encoder_mask)
+        return context
+
+    def _create_rta_encoder_attention_mask(self, context: Tensor) -> Tensor:
+        if self.encoder_num_heads is None:
+            raise ValueError("encoder_num_heads must be set when encoder is enabled.")
+        batch_size, num_wavelengths, _embedding_size = context.shape
+        return torch.zeros(
+            (batch_size, self.encoder_num_heads, num_wavelengths, num_wavelengths),
+            device=context.device,
+            dtype=context.dtype,
+        )
+
+    def _normalize_rta_targets(self, rta_targets: Tensor) -> Tensor:
+        if rta_targets.ndim == 2:
+            batch_size, num_points = rta_targets.shape
+            if num_points % 3 != 0:
+                raise ValueError(f"Invalid RTA shape: {rta_targets.shape}")
+            rta_targets = rta_targets.reshape((batch_size, num_points // 3, 3))
+        if rta_targets.ndim == 3:
+            if rta_targets.shape[-1] != 3:
+                raise ValueError(f"Invalid RTA shape: {rta_targets.shape}")
+            return (rta_targets - self.rta_mean) / (
+                self.rta_std + self.normalization_epsilon
+            )
+        raise ValueError(f"Invalid RTA shape: {rta_targets.shape}")
+
+    def _normalize_thicknesses(self, thicknesses: Tensor) -> Tensor:
+        return (thicknesses - self.thickness_mean) / (
+            self.thickness_std + self.normalization_epsilon
+        )
+
+    def _map_thickness_head_outputs(
+        self, thickness_raw: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        mean_raw = thickness_raw[..., 0]
+        kappa_raw = thickness_raw[..., 1]
+        thickness_mu = torch.sigmoid(mean_raw)
+        thickness_mu = torch.clamp(
+            thickness_mu,
+            min=self.mu_minimum_epsilon,
+            max=1.0 - self.mu_minimum_epsilon,
+        )
+        thickness_kappa = torch.nn.functional.softplus(kappa_raw) + self.kappa_floor
+        thickness_kappa = torch.clamp(
+            thickness_kappa, min=self.kappa_floor, max=self.kappa_maximum
+        )
+        return thickness_mu, thickness_kappa
+
+    def _compute_beta_log_prob(
+        self, normalized_thickness: Tensor, alpha: Tensor, beta: Tensor
+    ) -> Tensor:
+        normalized_thickness = torch.clamp(
+            normalized_thickness,
+            min=self.normalized_thickness_epsilon,
+            max=1.0 - self.normalized_thickness_epsilon,
+        )
+        log_beta = torch.lgamma(alpha) + torch.lgamma(beta) - torch.lgamma(alpha + beta)
+        return (
+            (alpha - 1.0) * torch.log(normalized_thickness)
+            + (beta - 1.0) * torch.log1p(-normalized_thickness)
+            - log_beta
+        )
+
+    def _compute_beta_log_prob_physical(
+        self, thickness: Tensor, alpha: Tensor, beta: Tensor
+    ) -> Tensor:
+        thickness_range = self.t_max_um - self.t_min_um
+        normalized_thickness = (thickness - self.t_min_um) / thickness_range
+        log_prob = self._compute_beta_log_prob(
+            normalized_thickness=normalized_thickness,
+            alpha=alpha,
+            beta=beta,
+        )
+        return log_prob - torch.log(thickness_range)
+
+    def _compute_beta_entropy(self, alpha: Tensor, beta: Tensor) -> Tensor:
+        log_beta = torch.lgamma(alpha) + torch.lgamma(beta) - torch.lgamma(alpha + beta)
+        return (
+            log_beta
+            - (alpha - 1.0) * torch.digamma(alpha)
+            - (beta - 1.0) * torch.digamma(beta)
+            + (alpha + beta - 2.0) * torch.digamma(alpha + beta)
+        )
+
+    @staticmethod
+    def _gather_params(params: Tensor, idx: Tensor) -> Tensor:
+        """
+        Gathers the parameters corresponding to the given indices. Can be used to gather thicknesses params
+        corresponding to the selected material.
+        """
+        return params.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
