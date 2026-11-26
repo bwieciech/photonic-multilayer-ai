@@ -2,6 +2,12 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Optional, Self
 
 from multilayerai.activation import DEFAULT_ACTIVATION
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+    periodic_feature_count,
+    resolve_transformer_norm_style,
+)
 
 
 def validate_transformer_inverse_designer_encoder_decoder_configuration(
@@ -47,9 +53,9 @@ class TransformerInverseDesignerTrainingConfiguration:
     max_seq_len: int = 32
     activation: str = DEFAULT_ACTIVATION
     use_layer_norm: bool = True
-    transformer_norm_style: Literal["post", "pre"] = "post"
-    is_fan: bool = False
-    fan_p_ratio: Optional[float] = None
+    transformer_norm_style: Optional[TransformerNormStyle] = None
+    is_fanformer: bool = False
+    fan_p_ratio: float = DEFAULT_FAN_P_RATIO
 
     num_encoder_blocks: Optional[int] = 0
     encoder_num_heads: Optional[int] = None
@@ -170,10 +176,11 @@ class TransformerInverseDesignerTrainingConfiguration:
             raise ValueError(
                 "resume_checkpoint_dir and load_checkpoint_dir are mutually exclusive."
             )
-        if self.is_fan and self.fan_p_ratio is None:
-            raise ValueError("fan_p_ratio must be provided when is_fan is True.")
-        if self.transformer_norm_style not in {"post", "pre"}:
-            raise ValueError("transformer_norm_style must be 'post' or 'pre'.")
+        self.transformer_norm_style = resolve_transformer_norm_style(
+            self.transformer_norm_style, self.is_fanformer, self.use_layer_norm
+        )
+        if self.is_fanformer:
+            periodic_feature_count(self.embedding_size, self.fan_p_ratio)
 
     def validate(self) -> None:
         validate_transformer_inverse_designer_encoder_decoder_configuration(self)

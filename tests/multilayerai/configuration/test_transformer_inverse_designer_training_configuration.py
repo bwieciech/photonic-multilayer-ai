@@ -81,8 +81,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             "max_seq_len": 1,
             "activation": "relu",
             "use_layer_norm": True,
-            "is_fan": False,
-            "fan_p_ratio": None,
+            "is_fanformer": False,
             "t_min_um": 0.01,
             "t_max_um": 0.02,
             "training_method": "sft",
@@ -131,7 +130,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             _ = TransformerInverseDesignerTrainingConfiguration(**kwargs)
 
         kwargs = dict(valid_kwargs)
-        kwargs["is_fan"] = True
+        kwargs["is_fanformer"] = True
         kwargs["fan_p_ratio"] = None
         with self.assertRaises(ValueError):
             _ = TransformerInverseDesignerTrainingConfiguration(**kwargs)
@@ -155,8 +154,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             "max_seq_len": 1,
             "activation": "relu",
             "use_layer_norm": True,
-            "is_fan": False,
-            "fan_p_ratio": None,
+            "is_fanformer": False,
             "t_min_um": 0.01,
             "t_max_um": 0.02,
             "training_method": "sft",
@@ -257,8 +255,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             max_seq_len=1,
             activation="relu",
             use_layer_norm=True,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             t_min_um=0.01,
             t_max_um=0.02,
             training_method="sft",
@@ -288,8 +285,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             max_seq_len=1,
             activation="relu",
             use_layer_norm=True,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             t_min_um=0.01,
             t_max_um=0.02,
             training_method="sft",
@@ -326,8 +322,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             "max_seq_len": 1,
             "activation": "relu",
             "use_layer_norm": True,
-            "is_fan": False,
-            "fan_p_ratio": None,
+            "is_fanformer": False,
             "t_min_um": 0.01,
             "t_max_um": 0.02,
             "training_method": "sft",

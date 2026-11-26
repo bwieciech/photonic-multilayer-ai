@@ -1,10 +1,15 @@
-from typing import Any, Callable, Collection, Literal, Optional, Union
+from typing import Any, Callable, Collection, Optional, Union
 
 import einops
 import torch
 from collections import defaultdict
 
 from multilayerai.activation import DEFAULT_ACTIVATION, get_activation_instance
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+    resolve_transformer_norm_style,
+)
 from multilayerai.model.layers import Linear, Embedding
 from multilayerai.model.transformer.blocks.encoder import EncoderBlock
 
@@ -22,12 +27,12 @@ class TransformerRTAPredictor(torch.nn.Module):
         ff_hidden_dim: int,
         num_encoder_blocks: Union[int, Collection[int]],
         num_wavelengths: int,
-        is_fan: bool,
-        fan_p_ratio: Optional[float],
+        is_fanformer: bool = False,
+        fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
         max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
         activation: str = DEFAULT_ACTIVATION,
         use_layer_norm: bool = True,
-        transformer_norm_style: Literal["post", "pre"] = "post",
+        transformer_norm_style: Optional[TransformerNormStyle] = None,
         cache: bool = False,
     ):
         super().__init__()
@@ -36,9 +41,9 @@ class TransformerRTAPredictor(torch.nn.Module):
         self.num_heads = num_heads
         self.embedding_size = embedding_size
         self.num_wavelengths = num_wavelengths
-        if transformer_norm_style not in {"post", "pre"}:
-            raise ValueError("transformer_norm_style must be 'post' or 'pre'.")
-        self.transformer_norm_style = transformer_norm_style
+        self.transformer_norm_style = resolve_transformer_norm_style(
+            transformer_norm_style, is_fanformer, use_layer_norm
+        )
 
         self._assert_input_valid(num_encoder_blocks)
 
@@ -61,10 +66,10 @@ class TransformerRTAPredictor(torch.nn.Module):
                         num_heads,
                         ff_hidden_dim,
                         activation,
-                        is_fan,
+                        is_fanformer,
                         fan_p_ratio,
                         use_layer_norm,
-                        transformer_norm_style,
+                        self.transformer_norm_style,
                     )
                     for _ in range(num_encoder_blocks)
                 ]
@@ -84,10 +89,10 @@ class TransformerRTAPredictor(torch.nn.Module):
                         num_heads,
                         ff_hidden_dim,
                         activation,
-                        is_fan,
+                        is_fanformer,
                         fan_p_ratio,
                         use_layer_norm,
-                        transformer_norm_style,
+                        self.transformer_norm_style,
                         n_instances=n_active,
                     )
                 )

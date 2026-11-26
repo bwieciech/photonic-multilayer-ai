@@ -145,15 +145,41 @@ class TestForwardTrainingResume(unittest.TestCase):
                 "Checkpoint architecture mismatch for activation: 'tanh' != 'relu'.",
             )
 
+    def test_resume_rejects_a_changed_fourier_architecture_or_ratio(self) -> None:
+        # given
+        config = TransformerRTAPredictorTrainingConfiguration(
+            str(self.dataset), "runs", is_fanformer=True, fan_p_ratio=0.25
+        )
+        with RTADataset(
+            str(self.dataset), cache_data=False, dataset_type=DatasetType.TRAIN
+        ) as dataset:
+            checkpoint = {
+                "configuration": asdict(config),
+                "dataset_metadata": build_dataset_metadata(dataset),
+            }
+            for field, value in (("is_fanformer", False), ("fan_p_ratio", 0.375)):
+                requested = replace(config, **{field: value})
+
+                # when / then
+                with (
+                    self.subTest(field=field),
+                    self.assertRaisesRegex(
+                        ValueError, f"architecture mismatch for {field}"
+                    ),
+                ):
+                    train_rta_predictor_model.validate_resume_configuration(
+                        checkpoint, "", requested, dataset
+                    )
+
     def test_gpu_resume_restores_rng_splits_history_and_optimizer_overrides(
         self,
     ) -> None:
         # given
         architecture = dict(
             activation="tanh",
-            is_fan=True,
+            is_fanformer=True,
             fan_p_ratio=0.125,
-            use_layer_norm=False,
+            use_layer_norm=True,
             transformer_norm_style="pre",
         )
         original = self.run_training("configured", **architecture)

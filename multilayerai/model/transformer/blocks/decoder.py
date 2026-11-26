@@ -1,7 +1,11 @@
-from typing import Literal, Optional
+from typing import Optional
 
 import torch
 
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+)
 from multilayerai.model.transformer.blocks.attention import (
     CausalSelfAttention,
     CrossAttention,
@@ -10,6 +14,7 @@ from multilayerai.model.transformer.blocks.feed_forward import FeedForward
 
 
 class DecoderBlock(torch.nn.Module):
+
     def __init__(
         self,
         input_embedding_size: int,
@@ -17,12 +22,12 @@ class DecoderBlock(torch.nn.Module):
         num_heads: int,
         ff_hidden_dim: int,
         activation: str,
-        is_fan: bool,
-        fan_p_ratio: Optional[float],
-        use_layer_norm: bool,
-        transformer_norm_style: Literal["post", "pre"] = "post",
+        is_fanformer: bool = False,
+        fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
+        use_layer_norm: bool = True,
+        transformer_norm_style: Optional[TransformerNormStyle] = None,
         n_instances: Optional[int] = None,
-    ):
+    ) -> None:
         super().__init__()
 
         self._causal_self_attention = CausalSelfAttention(
@@ -31,6 +36,8 @@ class DecoderBlock(torch.nn.Module):
             n_instances,
             use_layer_norm=use_layer_norm,
             transformer_norm_style=transformer_norm_style,
+            is_fanformer=is_fanformer,
+            fan_p_ratio=fan_p_ratio,
         )
         self._cross_attention = CrossAttention(
             input_embedding_size,
@@ -38,14 +45,15 @@ class DecoderBlock(torch.nn.Module):
             n_instances,
             use_layer_norm=use_layer_norm,
             transformer_norm_style=transformer_norm_style,
+            is_fanformer=is_fanformer,
+            fan_p_ratio=fan_p_ratio,
         )
         self._feed_forward = FeedForward(
             input_embedding_size,
             output_embedding_size,
             ff_hidden_dim,
             activation,
-            is_fan,
-            fan_p_ratio,
+            is_fanformer,
             use_layer_norm,
             transformer_norm_style,
             n_instances,

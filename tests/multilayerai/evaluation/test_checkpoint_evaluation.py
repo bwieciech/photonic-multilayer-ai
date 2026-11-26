@@ -48,8 +48,7 @@ def build_configuration_payload(refractive_indices_dir: str) -> dict:
         "encoder_num_heads": 2,
         "encoder_ff_hidden_dim": 32,
         "max_seq_len": 8,
-        "is_fan": False,
-        "fan_p_ratio": None,
+        "is_fanformer": False,
         "t_min_um": 0.01,
         "t_max_um": 0.5,
         "training_method": "ppo",
@@ -98,7 +97,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
             decoder_ff_hidden_dim=config.decoder_ff_hidden_dim,
             num_decoder_blocks=config.num_decoder_blocks,
             num_wavelengths=self._dataset.num_wavelengths,
-            is_fan=config.is_fan,
+            is_fanformer=config.is_fanformer,
             fan_p_ratio=config.fan_p_ratio,
             rta_mean=torch.tensor([0.4, 0.2, 0.4]),
             rta_std=torch.tensor([0.3, 0.3, 0.3]),
@@ -108,6 +107,8 @@ class TestCheckpointEvaluation(unittest.TestCase):
             t_max_um=config.t_max_um,
             max_seq_len=config.max_seq_len,
             activation=config.activation,
+            use_layer_norm=config.use_layer_norm,
+            transformer_norm_style=config.transformer_norm_style,
             num_encoder_blocks=config.num_encoder_blocks,
             encoder_num_heads=config.encoder_num_heads,
             encoder_ff_hidden_dim=config.encoder_ff_hidden_dim,
@@ -214,8 +215,17 @@ class TestCheckpointEvaluation(unittest.TestCase):
             f"Could not find a configuration or checkpoint in {self._run_dir}.",
         )
 
-    def test_build_model_from_checkpoint_restores_exact_state(self):
+    def test_build_model_from_checkpoint_restores_fanformer_weights_and_predictions(
+        self,
+    ) -> None:
         # given
+        settings = dict(
+            build_configuration_payload(self._refractive_indices_tmp.name),
+            is_fanformer=True,
+            fan_p_ratio=0.375,
+        )
+        with open(os.path.join(self._run_dir, "configuration.json"), "w") as file:
+            json.dump(settings, file)
         reference_model = self._build_reference_model()
         checkpoint_path = os.path.join(self._run_dir, "best_checkpoint.pth")
         # A checkpoint saved on a different host may name a CUDA device absent here.
@@ -248,6 +258,57 @@ class TestCheckpointEvaluation(unittest.TestCase):
             expected = reference_model(target, prefix, thickness)
             actual = rebuilt(target, prefix, thickness)
         torch.testing.assert_close(actual.material_logits, expected.material_logits)
+        torch.testing.assert_close(actual.thickness_mu, expected.thickness_mu)
+        torch.testing.assert_close(actual.thickness_kappa, expected.thickness_kappa)
+        torch.testing.assert_close(actual.value, expected.value)
+
+    def test_standard_checkpoint_preserves_predictions_for_pre_norm_and_disabled_norm(
+        self,
+    ) -> None:
+        # given
+        target = torch.as_tensor(self._dataset[0].target_rta).unsqueeze(0)
+        prefix = torch.tensor(
+            [
+                [
+                    self._dataset.start_of_structure_idx,
+                    self._dataset.materials_to_indices["Air"],
+                ]
+            ]
+        )
+        thickness = torch.zeros_like(prefix, dtype=torch.float32)
+        for style, use_layer_norm in (("pre", True), ("post", False)):
+            with self.subTest(style=style, use_layer_norm=use_layer_norm):
+                settings = dict(
+                    build_configuration_payload(self._refractive_indices_tmp.name),
+                    transformer_norm_style=style,
+                    use_layer_norm=use_layer_norm,
+                )
+                with open(
+                    os.path.join(self._run_dir, "configuration.json"), "w"
+                ) as file:
+                    json.dump(settings, file)
+                reference = self._build_reference_model()
+                checkpoint_path = os.path.join(self._run_dir, "best_checkpoint.pth")
+                torch.save(
+                    {"model_state_dict": reference.state_dict()}, checkpoint_path
+                )
+
+                # when
+                restored = build_model_from_checkpoint(
+                    load_run_configuration(self._run_dir),
+                    self._dataset,
+                    checkpoint_path,
+                    torch.device("cpu"),
+                )
+
+                # then
+                with torch.no_grad():
+                    expected = reference(target, prefix, thickness)
+                    actual = restored(target, prefix, thickness)
+                torch.testing.assert_close(
+                    actual.material_logits, expected.material_logits, rtol=0, atol=0
+                )
+                torch.testing.assert_close(actual.value, expected.value, rtol=0, atol=0)
 
     def test_build_model_from_checkpoint_restores_normalization_buffers(self):
         # given

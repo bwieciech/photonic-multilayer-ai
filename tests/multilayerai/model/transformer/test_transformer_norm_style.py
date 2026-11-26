@@ -161,8 +161,7 @@ class TestTransformerNormStyleFeedForward(unittest.TestCase):
                         output_embedding_size=input_embedding_size,
                         ff_hidden_dim=ff_hidden_dim,
                         activation="relu",
-                        is_fan=False,
-                        fan_p_ratio=None,
+                        is_fanformer=False,
                         use_layer_norm=use_layer_norm,
                         transformer_norm_style=transformer_norm_style,
                     )
@@ -174,68 +173,10 @@ class TestTransformerNormStyleFeedForward(unittest.TestCase):
                     )
                     self.assertTrue(torch.allclose(output, expected))
 
-    def test_feed_forward_requires_fan_p_ratio_when_fan_enabled(self) -> None:
-        # given
-        input_embedding_size = 4
-        ff_hidden_dim = 8
-
-        # when / then
-        with self.assertRaises(ValueError):
-            _ = FeedForward(
-                input_embedding_size=input_embedding_size,
-                output_embedding_size=input_embedding_size,
-                ff_hidden_dim=ff_hidden_dim,
-                activation="relu",
-                is_fan=True,
-                fan_p_ratio=None,
-                use_layer_norm=True,
-            )
-
-    def test_feed_forward_executes_fan_path_when_enabled(self) -> None:
-        # given
-        torch.manual_seed(0)
-        batch_size = 2
-        seq_len = 3
-        input_embedding_size = 4
-        ff_hidden_dim = 8
-        x = torch.randn(batch_size, seq_len, input_embedding_size)
-        ff = FeedForward(
-            input_embedding_size=input_embedding_size,
-            output_embedding_size=input_embedding_size,
-            ff_hidden_dim=ff_hidden_dim,
-            activation="relu",
-            is_fan=True,
-            fan_p_ratio=0.5,
-            use_layer_norm=True,
-            transformer_norm_style="post",
-        )
-        ff.fc_2.W.data.zero_()
-        ff.fc_2.b.data.zero_()
-
-        # when
-        output = ff(x=x)
-
-        # then
-        expected = ff.layer_norm(x)
-        self.assertTrue(torch.allclose(output, expected))
-
-    def test_feed_forward_raises_on_invalid_transformer_norm_style(self) -> None:
-        # given
-        x = torch.randn(2, 3, 4)
-        ff = FeedForward(
-            input_embedding_size=4,
-            output_embedding_size=4,
-            ff_hidden_dim=8,
-            activation="relu",
-            is_fan=False,
-            fan_p_ratio=None,
-            use_layer_norm=True,
-            transformer_norm_style="invalid",
-        )
-
-        # when / then
-        with self.assertRaises(ValueError):
-            _ = ff(x=x)
+    def test_feed_forward_rejects_unknown_norm_styles_at_construction(self) -> None:
+        # given / when / then
+        with self.assertRaisesRegex(ValueError, "transformer_norm_style"):
+            FeedForward(4, 4, 8, "relu", False, True, transformer_norm_style="invalid")
 
 
 class TestTransformerNormStyleWiring(unittest.TestCase):
@@ -250,8 +191,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
             num_heads=2,
             ff_hidden_dim=16,
             activation="relu",
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             use_layer_norm=True,
             transformer_norm_style=transformer_norm_style,
             n_instances=None,
@@ -276,8 +216,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
             num_heads=2,
             ff_hidden_dim=16,
             activation="relu",
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             use_layer_norm=True,
             transformer_norm_style=transformer_norm_style,
             n_instances=None,
@@ -315,8 +254,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
             decoder_ff_hidden_dim=16,
             num_decoder_blocks=2,
             num_wavelengths=4,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             rta_mean=torch.zeros(3),
             rta_std=torch.ones(3),
             thickness_mean=0.0,
@@ -358,31 +296,25 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
         self,
     ) -> None:
         # given
-        transformer_norm_style = "pre"
+        for depths in (1, [1, 2]):
+            with self.subTest(depths=depths):
+                # when
+                model = TransformerRTAPredictor(
+                    num_tokens=6,
+                    embedding_size=8,
+                    padding_token_idx=0,
+                    num_heads=2,
+                    ff_hidden_dim=16,
+                    num_encoder_blocks=depths,
+                    num_wavelengths=4,
+                    transformer_norm_style="pre",
+                )
 
-        # when
-        model = TransformerRTAPredictor(
-            num_tokens=6,
-            embedding_size=8,
-            padding_token_idx=0,
-            num_heads=2,
-            ff_hidden_dim=16,
-            num_encoder_blocks=1,
-            num_wavelengths=4,
-            is_fan=False,
-            fan_p_ratio=None,
-            transformer_norm_style=transformer_norm_style,
-        )
-
-        # then
-        self.assertEqual(len(model.encoder_blocks), 1)
-        encoder_block = model.encoder_blocks[0]
-        self.assertEqual(
-            encoder_block.self_attention.transformer_norm_style, transformer_norm_style
-        )
-        self.assertEqual(
-            encoder_block.feed_forward.transformer_norm_style, transformer_norm_style
-        )
+                # then
+                self.assertEqual(len(model.encoder_blocks), 1 if depths == 1 else 2)
+                for block in model.encoder_blocks:
+                    self.assertEqual(block.self_attention.transformer_norm_style, "pre")
+                    self.assertEqual(block.feed_forward.transformer_norm_style, "pre")
 
     def test_inverse_designer_training_config_rejects_invalid_transformer_norm_style(
         self,
@@ -406,8 +338,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
             "activation": "relu",
             "use_layer_norm": True,
             "transformer_norm_style": "invalid",
-            "is_fan": False,
-            "fan_p_ratio": None,
+            "is_fanformer": False,
             "t_min_um": 0.01,
             "t_max_um": 0.02,
             "training_method": "sft",
@@ -435,47 +366,15 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
         # then
         self.assertEqual(config.transformer_norm_style, "post")
 
-    def test_attention_blocks_raise_on_invalid_transformer_norm_style(self) -> None:
+    def test_attention_blocks_reject_unknown_norm_styles_at_construction(self) -> None:
         # given
-        torch.manual_seed(0)
-        x = torch.randn(2, 3, 4)
-        context = torch.randn(2, 5, 4)
-        num_heads = 2
-        cross_attn_mask = torch.zeros(2, num_heads, 3, 5)
-        self_attn_mask = torch.zeros(2, num_heads, 3, 3)
-        padding_mask = torch.zeros(2, num_heads, 3, 3)
-        invalid_style = "invalid"
-
-        # when / then
-        cross = CrossAttention(
-            embedding_size=4,
-            num_heads=num_heads,
-            use_layer_norm=True,
-            transformer_norm_style=invalid_style,
-        )
-        cross.mha = ZeroMHA()
-        with self.assertRaises(ValueError):
-            _ = cross(x=x, context=context, attn_mask=cross_attn_mask)
-
-        global_self = GlobalSelfAttention(
-            embedding_size=4,
-            num_heads=num_heads,
-            use_layer_norm=True,
-            transformer_norm_style=invalid_style,
-        )
-        global_self.mha = ZeroMHA()
-        with self.assertRaises(ValueError):
-            _ = global_self(x=x, attn_mask=self_attn_mask)
-
-        causal = CausalSelfAttention(
-            embedding_size=4,
-            num_heads=num_heads,
-            use_layer_norm=True,
-            transformer_norm_style=invalid_style,
-        )
-        causal.mha = ZeroMHA()
-        with self.assertRaises(ValueError):
-            _ = causal(x=x, padding_mask=padding_mask)
+        for attention in (CrossAttention, GlobalSelfAttention, CausalSelfAttention):
+            # when / then
+            with (
+                self.subTest(attention=attention),
+                self.assertRaisesRegex(ValueError, "transformer_norm_style"),
+            ):
+                attention(4, 2, transformer_norm_style="invalid")
 
     def test_transformer_inverse_designer_rejects_invalid_transformer_norm_style(
         self,
@@ -493,8 +392,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
                 decoder_ff_hidden_dim=16,
                 num_decoder_blocks=1,
                 num_wavelengths=4,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
                 rta_mean=torch.zeros(3),
                 rta_std=torch.ones(3),
                 thickness_mean=0.0,
@@ -517,8 +415,7 @@ class TestTransformerNormStyleWiring(unittest.TestCase):
                 ff_hidden_dim=16,
                 num_encoder_blocks=1,
                 num_wavelengths=4,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
                 transformer_norm_style="invalid",
             )
 
@@ -535,8 +432,7 @@ class TestTransformerRTAPredictorCoverage(unittest.TestCase):
             ff_hidden_dim=16,
             num_encoder_blocks=1,
             num_wavelengths=4,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             cache=True,
         )
         materials = torch.tensor([[1, 2, 0], [3, 4, 5]], dtype=torch.long)
@@ -569,8 +465,7 @@ class TestTransformerRTAPredictorCoverage(unittest.TestCase):
             ff_hidden_dim=16,
             num_encoder_blocks=[0, 1, 2],
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
         observed_mask_dims: list[int] = []
 

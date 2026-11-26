@@ -44,8 +44,18 @@ histogram uniformly over the configured range. For exact counts, set `layer_coun
 each layer count. The HDF5 file records the realized quotas, seed, threshold, and dataset ID. Generate a fresh static file
 and rebuild derived targets to obtain a new holdout. Existing two-split HDF5 files remain readable.
 
-The inverse designer and forward predictor default to GELU. Set the top-level `activation` field in the run JSON to
-`gelu`, `relu`, `sigmoid`, or `tanh`.
+The inverse designer and forward predictor use a standard Transformer by default. Set `"is_fanformer": true` in
+either training JSON to use FANFormer. Each attention block maps its input to cosine, sine, and affine features
+before projecting queries, keys, and values. The inverse designer applies the same map to its decoder queries
+and spectral context in cross-attention. FANFormer uses pre-layer normalization and SwiGLU in every block.
+Each SwiGLU branch uses the configured feed-forward hidden width. [FANFormer architecture, Section 3](https://arxiv.org/pdf/2502.21309#page=4)
+
+The default `fan_p_ratio` is 0.25. For an embedding of width 128, this gives 32 cosine, 32 sine, and 64 affine
+features. A custom ratio can be at most 0.5 and must allocate at least one feature per trigonometric branch
+after rounding down.
+
+The `activation` setting controls the task output heads in both models and the standard Transformer's feed-forward
+blocks. It defaults to `gelu` and also accepts `relu`, `sigmoid`, or `tanh`.
 
 Both trainers evaluate VALIDATION after each epoch. The inverse trainer selects the greatest validation reward.
 The forward trainer selects the lowest validation MSE for each model depth. `checkpoint.pth` holds resumable training

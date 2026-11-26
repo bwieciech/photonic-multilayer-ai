@@ -333,7 +333,7 @@ def validate_resume_configuration(
         "activation",
         "use_layer_norm",
         "transformer_norm_style",
-        "is_fan",
+        "is_fanformer",
         "fan_p_ratio",
     ):
         original, requested = getattr(previous, field), getattr(config, field)
@@ -442,7 +442,7 @@ def train_configured_predictor(
         ff_hidden_dim=model_training_config.ff_hidden_dim,
         num_encoder_blocks=model_training_config.num_encoder_blocks,
         num_wavelengths=len(train_dataset.wavelengths_um),
-        is_fan=model_training_config.is_fan,
+        is_fanformer=model_training_config.is_fanformer,
         fan_p_ratio=model_training_config.fan_p_ratio,
         activation=model_training_config.activation,
         use_layer_norm=model_training_config.use_layer_norm,

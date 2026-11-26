@@ -1,7 +1,13 @@
 from dataclasses import dataclass
-from typing import Collection, Literal, Optional, Union
+from typing import Collection, Optional, Union
 
 from multilayerai.activation import DEFAULT_ACTIVATION
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+    periodic_feature_count,
+    resolve_transformer_norm_style,
+)
 
 
 @dataclass
@@ -20,9 +26,9 @@ class TransformerRTAPredictorTrainingConfiguration:
     early_stopping_epochs_threshold: int = 3
     activation: str = DEFAULT_ACTIVATION
     use_layer_norm: bool = True
-    transformer_norm_style: Literal["post", "pre"] = "post"
-    is_fan: bool = False
-    fan_p_ratio: Optional[float] = None
+    transformer_norm_style: Optional[TransformerNormStyle] = None
+    is_fanformer: bool = False
+    fan_p_ratio: float = DEFAULT_FAN_P_RATIO
     cache_data: bool = False
     resume_checkpoint_dir: Optional[str] = None
     evaluate_test_on_finish: bool = True
@@ -30,3 +36,8 @@ class TransformerRTAPredictorTrainingConfiguration:
     def __post_init__(self) -> None:
         if not isinstance(self.evaluate_test_on_finish, bool):
             raise ValueError("evaluate_test_on_finish must be a boolean.")
+        self.transformer_norm_style = resolve_transformer_norm_style(
+            self.transformer_norm_style, self.is_fanformer, self.use_layer_norm
+        )
+        if self.is_fanformer:
+            periodic_feature_count(self.embedding_size, self.fan_p_ratio)

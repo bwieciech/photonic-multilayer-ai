@@ -27,8 +27,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         # then
@@ -55,8 +54,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
                 ff_hidden_dim=ff_hidden_dim,
                 num_encoder_blocks=num_encoder_blocks,
                 num_wavelengths=num_wavelengths,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
             )
         self.assertIn("must be sorted in ascending order", str(context.exception))
 
@@ -80,8 +78,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
                 ff_hidden_dim=ff_hidden_dim,
                 num_encoder_blocks=num_encoder_blocks,
                 num_wavelengths=num_wavelengths,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
             )
         self.assertIn("must be sorted in ascending order", str(context.exception))
 
@@ -104,8 +101,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         # then
@@ -131,8 +127,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         # then
@@ -168,8 +163,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         # then
@@ -214,8 +208,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         materials = torch.randint(1, num_tokens, (batch_size, seq_len))
@@ -254,8 +247,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         materials = torch.tensor(
@@ -290,7 +282,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
         torch.manual_seed(7)
         for depth in (1, [0, 1, 2]):
             with self.subTest(depth=depth):
-                model = TransformerRTAPredictor(8, 16, 0, 2, 32, depth, 6, False, None)
+                model = TransformerRTAPredictor(8, 16, 0, 2, 32, depth, 6, False)
                 materials = torch.tensor([[3, 4, 2, 5]])
                 thicknesses = torch.tensor([[0.0, 0.2, 0.4, 0.0]])
                 padded_materials = torch.nn.functional.pad(materials, (0, 3))
@@ -320,8 +312,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         materials = torch.zeros((batch_size, seq_len), dtype=torch.long)
@@ -354,8 +345,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         materials = torch.randint(1, num_tokens, (batch_size, seq_len))
@@ -388,8 +378,7 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
             ff_hidden_dim=ff_hidden_dim,
             num_encoder_blocks=num_encoder_blocks,
             num_wavelengths=num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         materials = torch.ones(batch_size, seq_len, dtype=torch.long)

@@ -43,8 +43,7 @@ class TestTrainTransformerInverseDesignerSmoke(unittest.TestCase):
                 max_seq_len=16,
                 activation="relu",
                 use_layer_norm=True,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=True,
                 t_min_um=0.01,
                 t_max_um=0.5,
                 training_method="sft",
@@ -78,6 +77,10 @@ class TestTrainTransformerInverseDesignerSmoke(unittest.TestCase):
                 weights_only=True,
             )
             self.assertEqual(sft_checkpoint["configuration"]["training_method"], "sft")
+            self.assertIs(sft_checkpoint["configuration"]["is_fanformer"], True)
+            self.assertEqual(
+                sft_checkpoint["configuration"]["transformer_norm_style"], "pre"
+            )
 
             ppo_config = TransformerInverseDesignerTrainingConfiguration(
                 dataset_path=dataset_path,
@@ -95,8 +98,7 @@ class TestTrainTransformerInverseDesignerSmoke(unittest.TestCase):
                 max_seq_len=16,
                 activation="relu",
                 use_layer_norm=True,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
                 t_min_um=0.01,
                 t_max_um=0.5,
                 training_method="ppo",

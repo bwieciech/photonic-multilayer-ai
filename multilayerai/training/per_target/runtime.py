@@ -122,7 +122,7 @@ def build_temperature_controlled_model(
         decoder_ff_hidden_dim=configuration.decoder_ff_hidden_dim,
         num_decoder_blocks=configuration.num_decoder_blocks,
         num_wavelengths=target_dataset.num_wavelengths,
-        is_fan=configuration.is_fan,
+        is_fanformer=configuration.is_fanformer,
         fan_p_ratio=configuration.fan_p_ratio,
         rta_mean=rta_mean,
         rta_std=rta_std,

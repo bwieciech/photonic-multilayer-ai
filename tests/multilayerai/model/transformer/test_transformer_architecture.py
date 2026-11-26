@@ -5,7 +5,7 @@ import torch
 import numpy as np
 
 from multilayerai.model.layers import LayerNorm
-from multilayerai.model.transformer.blocks.feed_forward import FeedForward
+from multilayerai.model.transformer.blocks.feed_forward import FeedForward, SwiGLU
 from multilayerai.model.transformer.transformer_inverse_designer import (
     TransformerInverseDesigner,
 )
@@ -15,7 +15,8 @@ from multilayerai.model.transformer.transformer_rta_predictor import (
 
 
 class TestPredictorArchitecture(unittest.TestCase):
-    def test_parallel_predictors_reproduce_each_independent_fan_model(self) -> None:
+
+    def test_parallel_predictors_reproduce_each_independent_fanformer(self) -> None:
         # given
         settings = dict(
             num_tokens=5,
@@ -24,11 +25,12 @@ class TestPredictorArchitecture(unittest.TestCase):
             num_heads=2,
             ff_hidden_dim=8,
             num_wavelengths=3,
-            is_fan=True,
-            fan_p_ratio=0.125,
+            is_fanformer=True,
+            fan_p_ratio=0.375,
             transformer_norm_style="pre",
         )
-        parallel = TransformerRTAPredictor(**settings, num_encoder_blocks=[1, 1])
+        depths = [1, 2]
+        parallel = TransformerRTAPredictor(**settings, num_encoder_blocks=depths)
         materials = torch.tensor([[1, 2, 4], [2, 0, 3]])
         thicknesses = torch.tensor([[0.2, 0.1, 0], [0.05, 0.3, 0.1]])
 
@@ -37,22 +39,33 @@ class TestPredictorArchitecture(unittest.TestCase):
             output = parallel(materials, thicknesses)
 
         # then
-        for index in range(2):
-            single = TransformerRTAPredictor(**settings, num_encoder_blocks=1)
+        for index, depth in enumerate(depths):
+            single = TransformerRTAPredictor(**settings, num_encoder_blocks=depth)
             for model in (single, parallel):
                 self.assertEqual(model.embedding_size, 6)
                 self.assertEqual(model.transformer_norm_style, "pre")
                 block = model.encoder_blocks[0].feed_forward
                 self.assertEqual(block.transformer_norm_style, "pre")
                 self.assertIsInstance(block.layer_norm, LayerNorm)
-                self.assertEqual(block.fan.linear_p.out_features, 1)
+                self.assertIsInstance(block.activation, SwiGLU)
+                attention = model.encoder_blocks[0].self_attention
+                self.assertEqual(attention.fourier_features.phase.out_features, 2)
             self.assertIsNone(single.instance_groups)
             self.assertEqual(tuple(single.thickness_embedder.W.shape), (1, 6))
             state = single.state_dict()
-            for key, value in parallel.state_dict().items():
-                if key != "num_encoder_blocks":
-                    self.assertEqual(value.shape, (2, *state[key].shape), key)
-                    state[key] = value[index]
+            parallel_state = parallel.state_dict()
+            for key, parameter in state.items():
+                if key == "num_encoder_blocks":
+                    continue
+                active = [0, 1]
+                if key.startswith("encoder_blocks."):
+                    block_index = int(key.split(".")[1])
+                    active = [
+                        i for i, blocks in enumerate(depths) if blocks > block_index
+                    ]
+                value = parallel_state[key]
+                self.assertEqual(value.shape, (len(active), *parameter.shape), key)
+                state[key] = value[active.index(index)]
             single.load_state_dict(state)
             with torch.no_grad():
                 torch.testing.assert_close(
@@ -71,8 +84,7 @@ class TestPredictorArchitecture(unittest.TestCase):
             ff_hidden_dim=6,
             num_encoder_blocks=0,
             num_wavelengths=2,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
             cache=True,
         )
         self.assertIs(model.cache, True)
@@ -88,6 +100,33 @@ class TestPredictorArchitecture(unittest.TestCase):
         self.assertIsNot(initial_cache, model.cached_values)
         self.assertEqual(prediction.shape, (1, 2, 3))
 
+    def test_default_predictor_reproduces_standard_transformer_predictions(
+        self,
+    ) -> None:
+        # given
+        settings = dict(
+            num_tokens=4,
+            embedding_size=4,
+            padding_token_idx=3,
+            num_heads=2,
+            ff_hidden_dim=6,
+            num_encoder_blocks=1,
+            num_wavelengths=2,
+        )
+        baseline = TransformerRTAPredictor(**settings, is_fanformer=False)
+        materials = torch.tensor([[1, 0, 3]])
+        thicknesses = torch.tensor([[0.1, 0.3, 0.0]])
+
+        # when
+        default = TransformerRTAPredictor(**settings)
+        default.load_state_dict(baseline.state_dict())
+
+        # then
+        self.assertEqual(default.transformer_norm_style, "post")
+        torch.testing.assert_close(
+            default(materials, thicknesses), baseline(materials, thicknesses)
+        )
+
     def test_invalid_norm_style_names_the_two_supported_styles(self) -> None:
         # given / when
         with self.assertRaises(ValueError) as error:
@@ -99,8 +138,7 @@ class TestPredictorArchitecture(unittest.TestCase):
                 ff_hidden_dim=6,
                 num_encoder_blocks=1,
                 num_wavelengths=2,
-                is_fan=False,
-                fan_p_ratio=None,
+                is_fanformer=False,
                 transformer_norm_style="sideways",
             )
         # then
@@ -110,23 +148,27 @@ class TestPredictorArchitecture(unittest.TestCase):
 
 
 class TestFeedForwardArchitecture(unittest.TestCase):
-    def test_parallel_feed_forward_matches_independent_post_norm_blocks(self) -> None:
+
+    def test_parallel_feed_forward_matches_independent_transformer_and_fanformer_blocks(
+        self,
+    ) -> None:
         # given
         inputs = torch.arange(24, dtype=torch.float32).reshape(1, 2, 3, 4) / 7
-        for fan in (False, True):
-            with self.subTest(fan=fan):
+        for is_fanformer in (False, True):
+            with self.subTest(is_fanformer=is_fanformer):
                 settings = dict(
                     input_embedding_size=4,
                     output_embedding_size=4,
                     ff_hidden_dim=8,
                     activation="tanh",
-                    is_fan=fan,
-                    fan_p_ratio=0.125,
+                    is_fanformer=is_fanformer,
                     use_layer_norm=True,
                 )
                 parallel = FeedForward(**settings, n_instances=2)
                 single = FeedForward(**settings)
-                self.assertEqual(single.transformer_norm_style, "post")
+                self.assertEqual(
+                    single.transformer_norm_style, "pre" if is_fanformer else "post"
+                )
 
                 # when
                 with torch.no_grad():
@@ -159,8 +201,8 @@ class TestInverseArchitecture(unittest.TestCase):
             num_encoder_blocks=1,
             encoder_num_heads=3,
             encoder_ff_hidden_dim=8,
-            is_fan=True,
-            fan_p_ratio=0.125,
+            is_fanformer=True,
+            fan_p_ratio=0.375,
             rta_mean=torch.zeros(3, dtype=torch.float64),
             rta_std=torch.ones(3, dtype=torch.float64),
             thickness_mean=0,
@@ -169,12 +211,14 @@ class TestInverseArchitecture(unittest.TestCase):
             t_max_um=np.float64(0.48),
         )
 
-    def test_fan_dimensions_and_default_normalization_apply_to_each_block(self) -> None:
+    def test_fourier_width_depends_on_embedding_size_in_every_attention_block(
+        self,
+    ) -> None:
         # given / when
         model = TransformerInverseDesigner(**self.settings)
 
         # then
-        self.assertEqual(model.transformer_norm_style, "post")
+        self.assertEqual(model.transformer_norm_style, "pre")
         self.assertEqual(model.max_seq_len, 32)
         self.assertEqual(
             tuple(model.thickness_encoder.W.shape), (1, self.settings["embedding_size"])
@@ -190,13 +234,23 @@ class TestInverseArchitecture(unittest.TestCase):
         ):
             self.assertEqual(getattr(model, name), self.settings[name])
         self.assertEqual(len(model.decoder_blocks), 2)
-        for block, periodic_features in [
-            (model.rta_encoder_blocks[0].feed_forward, 1),
-            (model.decoder_blocks[0]._feed_forward, 2),
+        encoder = model.rta_encoder_blocks[0]
+        attention_blocks = [encoder.self_attention]
+        for decoder in model.decoder_blocks:
+            attention_blocks.extend(
+                [decoder._causal_self_attention, decoder._cross_attention]
+            )
+        for attention in attention_blocks:
+            self.assertIsInstance(attention.layer_norm, LayerNorm)
+            self.assertEqual(attention.transformer_norm_style, "pre")
+            self.assertEqual(attention.fourier_features.phase.out_features, 2)
+            self.assertEqual(attention.fourier_features.nonperiodic.out_features, 2)
+        for feed_forward in [
+            encoder.feed_forward,
+            *(block._feed_forward for block in model.decoder_blocks),
         ]:
-            self.assertIsInstance(block.layer_norm, LayerNorm)
-            self.assertEqual(block.transformer_norm_style, "post")
-            self.assertEqual(block.fan.linear_p.out_features, periodic_features)
+            self.assertIsInstance(feed_forward.activation, SwiGLU)
+            self.assertEqual(feed_forward.transformer_norm_style, "pre")
         for name in (
             "rta_mean",
             "rta_std",
@@ -206,6 +260,44 @@ class TestInverseArchitecture(unittest.TestCase):
             "t_max_um",
         ):
             self.assertEqual(model.state_dict()[name].dtype, torch.float32)
+
+    def test_material_predictions_depend_on_the_target_spectrum(self) -> None:
+        # given
+        torch.manual_seed(197)
+        model = TransformerInverseDesigner(**self.settings)
+        spectra = torch.tensor([[[0.2, 0.7, 0.1]] * 4], requires_grad=True)
+        materials = torch.tensor([[5, 3, 0]])
+        thicknesses = torch.tensor([[0.0, 0.0, 0.25]])
+
+        # when
+        logits = model(spectra, materials, thicknesses).material_logits
+        (gradient,) = torch.autograd.grad(logits[0, -1, 1], spectra, allow_unused=True)
+
+        # then
+        self.assertIsNotNone(gradient)
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(gradient.abs().sum().item(), 0.0)
+
+    def test_default_inverse_designer_loads_standard_transformer_weights(self) -> None:
+        # given
+        settings = dict(self.settings)
+        del settings["is_fanformer"]
+        del settings["fan_p_ratio"]
+        baseline = TransformerInverseDesigner(**settings, is_fanformer=False)
+
+        # when
+        default = TransformerInverseDesigner(**settings)
+        default.load_state_dict(baseline.state_dict())
+
+        # then
+        self.assertEqual(default.transformer_norm_style, "post")
+        spectra = torch.zeros(1, 4, 3)
+        prefix = torch.tensor([[5, 3]])
+        thicknesses = torch.zeros(1, 2)
+        torch.testing.assert_close(
+            default(spectra, prefix, thicknesses).material_logits,
+            baseline(spectra, prefix, thicknesses).material_logits,
+        )
 
     def test_beta_head_honors_its_probability_and_concentration_limits(self) -> None:
         # given
@@ -231,20 +323,10 @@ class TestInverseArchitecture(unittest.TestCase):
         self.assertEqual(model.normalization_epsilon, 1e-8)
         self.assertEqual(model.normalized_thickness_epsilon, 1e-6)
 
-    def test_configuration_diagnostics_identify_invalid_norm_style_and_missing_fan_ratio(
-        self,
-    ) -> None:
-        # given / when
-        with self.assertRaises(ValueError) as norm_error:
-            TransformerInverseDesigner(**self.settings, transformer_norm_style="other")
-        with self.assertRaises(ValueError) as fan_error:
-            FeedForward(4, 4, 8, "gelu", True, None, True)
+    def test_inverse_designer_rejects_a_ratio_too_small_for_its_embedding(self) -> None:
+        # given
+        settings = dict(self.settings, fan_p_ratio=0.125)
 
-        # then
-        self.assertEqual(
-            str(norm_error.exception), "transformer_norm_style must be 'post' or 'pre'."
-        )
-        self.assertEqual(
-            str(fan_error.exception),
-            "fan_p_ratio must be specified when is_fan is 'true'",
-        )
+        # when / then
+        with self.assertRaisesRegex(ValueError, "at least one periodic feature"):
+            TransformerInverseDesigner(**settings)

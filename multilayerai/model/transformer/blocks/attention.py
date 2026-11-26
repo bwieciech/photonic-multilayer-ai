@@ -1,112 +1,82 @@
-from typing import Literal, Optional
+from typing import Optional
 
 import torch
 
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+    resolve_transformer_norm_style,
+)
 from multilayerai.model.layers import LayerNorm, MultiheadAttention
+from multilayerai.model.layers.fan import AttentionFourierFeatures
 
 
-class CrossAttention(torch.nn.Module):
+class ResidualAttention(torch.nn.Module):
     def __init__(
         self,
         embedding_size: int,
         num_heads: int,
         n_instances: Optional[int] = None,
         use_layer_norm: bool = True,
-        transformer_norm_style: Literal["post", "pre"] = "post",
-    ):
+        transformer_norm_style: Optional[TransformerNormStyle] = None,
+        *,
+        is_fanformer: bool = False,
+        fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
+    ) -> None:
         super().__init__()
-        self.mha = MultiheadAttention(embedding_size, num_heads, n_instances)
+        self.transformer_norm_style = resolve_transformer_norm_style(
+            transformer_norm_style, is_fanformer, use_layer_norm
+        )
+        self.fourier_features = (
+            AttentionFourierFeatures(embedding_size, fan_p_ratio, n_instances)
+            if is_fanformer
+            else None
+        )
+        self.mha = MultiheadAttention(
+            embedding_size, num_heads, n_instances, bias=not is_fanformer
+        )
         self.layer_norm = (
             LayerNorm(embedding_size, n_instances)
             if use_layer_norm
             else torch.nn.Identity()
         )
-        self.transformer_norm_style = transformer_norm_style
 
+    def _attend(
+        self,
+        x: torch.Tensor,
+        context: Optional[torch.Tensor],
+        attn_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        query = self.layer_norm(x) if self.transformer_norm_style == "pre" else x
+        if self.fourier_features is not None:
+            query = self.fourier_features(query)
+            if context is not None:
+                context = self.fourier_features(context)
+        key_value = query if context is None else context
+        x = x + self.mha(
+            query=query, key=key_value, value=key_value, attn_mask=attn_mask
+        )
+        return self.layer_norm(x) if self.transformer_norm_style == "post" else x
+
+
+class CrossAttention(ResidualAttention):
     def forward(
         self,
         x: torch.Tensor,
         context: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
-    ):
-        x_input = x
-        if self.transformer_norm_style == "pre":
-            x = self.layer_norm(x)
-            x = self.mha(query=x, key=context, value=context, attn_mask=attn_mask)
-            return torch.add(x, x_input)
-        if self.transformer_norm_style == "post":
-            x = self.mha(query=x, key=context, value=context, attn_mask=attn_mask)
-            x = torch.add(x, x_input)
-            return self.layer_norm(x)
-        raise ValueError(
-            f"Unsupported transformer_norm_style: {self.transformer_norm_style}"
+    ) -> torch.Tensor:
+        return self._attend(x, context, attn_mask)
+
+
+class GlobalSelfAttention(ResidualAttention):
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        return self._attend(x, None, attn_mask)
+
+
+class CausalSelfAttention(ResidualAttention):
+    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
+        causal_mask = torch.nn.Transformer.generate_square_subsequent_mask(
+            x.size(-2), device=x.device, dtype=x.dtype
         )
-
-
-class GlobalSelfAttention(torch.nn.Module):
-    def __init__(
-        self,
-        embedding_size: int,
-        num_heads: int,
-        n_instances: Optional[int] = None,
-        use_layer_norm: bool = True,
-        transformer_norm_style: Literal["post", "pre"] = "post",
-    ):
-        super().__init__()
-        self.mha = MultiheadAttention(embedding_size, num_heads, n_instances)
-        self.layer_norm = (
-            LayerNorm(embedding_size, n_instances)
-            if use_layer_norm
-            else torch.nn.Identity()
-        )
-        self.transformer_norm_style = transformer_norm_style
-
-    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor):
-        x_input = x
-        if self.transformer_norm_style == "pre":
-            x = self.layer_norm(x)
-            x = self.mha(query=x, key=x, value=x, attn_mask=attn_mask)
-            return torch.add(x, x_input)
-        if self.transformer_norm_style == "post":
-            x = self.mha(query=x, key=x, value=x, attn_mask=attn_mask)
-            x = torch.add(x, x_input)
-            return self.layer_norm(x)
-        raise ValueError(
-            f"Unsupported transformer_norm_style: {self.transformer_norm_style}"
-        )
-
-
-class CausalSelfAttention(torch.nn.Module):
-    def __init__(
-        self,
-        embedding_size: int,
-        num_heads: int,
-        n_instances: Optional[int] = None,
-        use_layer_norm: bool = True,
-        transformer_norm_style: Literal["post", "pre"] = "post",
-    ):
-        super().__init__()
-        self.mha = MultiheadAttention(embedding_size, num_heads, n_instances)
-        self.layer_norm = (
-            LayerNorm(embedding_size, n_instances)
-            if use_layer_norm
-            else torch.nn.Identity()
-        )
-        self.transformer_norm_style = transformer_norm_style
-
-    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor):
-        attn_mask = torch.nn.Transformer.generate_square_subsequent_mask(x.size(-2)).to(
-            x.device
-        ) + padding_mask.to(x.device)
-        x_input = x
-        if self.transformer_norm_style == "pre":
-            x = self.layer_norm(x)
-            x = self.mha(query=x, key=x, value=x, attn_mask=attn_mask)
-            return torch.add(x, x_input)
-        if self.transformer_norm_style == "post":
-            x = self.mha(query=x, key=x, value=x, attn_mask=attn_mask)
-            x = torch.add(x, x_input)
-            return self.layer_norm(x)
-        raise ValueError(
-            f"Unsupported transformer_norm_style: {self.transformer_norm_style}"
-        )
+        return self._attend(x, None, causal_mask + padding_mask.to(x))

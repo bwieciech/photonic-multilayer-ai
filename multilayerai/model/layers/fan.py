@@ -3,29 +3,24 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from multilayerai.model.layers import Linear
+from multilayerai.configuration.transformer_architecture import periodic_feature_count
+from multilayerai.model.layers.linear import Linear
 
 
-class FourierAnalysisLayer(torch.nn.Module):
+class AttentionFourierFeatures(torch.nn.Module):
     def __init__(
         self,
-        in_features: int,
-        out_features: int,
+        embedding_size: int,
+        fan_p_ratio: float,
         n_instances: Optional[int] = None,
-        p_ratio: float = 0.25,
-    ):
+    ) -> None:
         super().__init__()
-
-        if not 0.0 < p_ratio <= 0.5:
-            raise ValueError("p_ratio must be in the ]0.0, 0.5] range")
-
-        p_out_features = int(out_features * p_ratio)
-        g_out_features = out_features - 2 * p_out_features
-
-        self.linear_p = Linear(in_features, p_out_features, n_instances)
-        self.linear_g = Linear(in_features, g_out_features, n_instances)
+        periodic = periodic_feature_count(embedding_size, fan_p_ratio)
+        self.phase = Linear(embedding_size, periodic, n_instances, bias=False)
+        self.nonperiodic = Linear(
+            embedding_size, embedding_size - 2 * periodic, n_instances
+        )
 
     def forward(self, x: Tensor) -> Tensor:
-        p = self.linear_p(x)
-        g = torch.relu(self.linear_g(x))
-        return torch.cat((torch.sin(p), torch.cos(p), g), dim=-1)
+        phase = self.phase(x)
+        return torch.cat((phase.cos(), phase.sin(), self.nonperiodic(x)), dim=-1)

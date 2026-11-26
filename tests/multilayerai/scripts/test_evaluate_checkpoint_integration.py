@@ -52,8 +52,8 @@ class TestEvaluationIntegration(unittest.TestCase):
             "encoder_num_heads": None,
             "encoder_ff_hidden_dim": None,
             "max_seq_len": 8,
-            "is_fan": False,
-            "fan_p_ratio": None,
+            "is_fanformer": True,
+            "activation": "gelu",
             "t_min_um": 0.01,
             "t_max_um": 0.5,
             "training_method": "ppo",
@@ -81,8 +81,7 @@ class TestEvaluationIntegration(unittest.TestCase):
             decoder_ff_hidden_dim=32,
             num_decoder_blocks=1,
             num_wavelengths=dataset.num_wavelengths,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=True,
             rta_mean=torch.tensor([0.4, 0.2, 0.4]),
             rta_std=torch.tensor([0.3, 0.3, 0.3]),
             thickness_mean=0.25,
@@ -286,6 +285,7 @@ class TestEvaluationIntegration(unittest.TestCase):
 
         # then
         self.assertEqual(payload["training_method"], "ppo")
+        self.assertIs(payload["is_fanformer"], True)
         self.assertEqual(payload["decode"], "greedy")
         self.assertEqual(payload["reward_mode_trained_with"], "shape_aware")
         self.assertEqual(payload["evaluation_reward_mode"], "l1")

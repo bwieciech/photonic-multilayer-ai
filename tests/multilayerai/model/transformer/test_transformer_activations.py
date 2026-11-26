@@ -65,8 +65,7 @@ class TestTransformerActivations(unittest.TestCase):
             embedding_size=4,
             padding_token_idx=3,
             num_wavelengths=2,
-            is_fan=False,
-            fan_p_ratio=None,
+            is_fanformer=False,
         )
 
         # when

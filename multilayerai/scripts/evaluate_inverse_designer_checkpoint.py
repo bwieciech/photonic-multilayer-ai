@@ -78,7 +78,7 @@ def evaluate_checkpoint(
         "decode": decode,
         "seed": seed,
         "training_method": config.training_method,
-        "is_fan": config.is_fan,
+        "is_fanformer": config.is_fanformer,
         "tmm_backend_trained_with": config.tmm_backend,
         "reward_mode_trained_with": config.reward_mode,
         "evaluation_tmm_backend": "vectorized",

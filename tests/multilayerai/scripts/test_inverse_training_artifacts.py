@@ -78,10 +78,10 @@ class TestInverseTrainingArtifacts(unittest.TestCase):
             num_encoder_blocks=1,
             encoder_num_heads=2,
             encoder_ff_hidden_dim=16,
-            is_fan=True,
+            is_fanformer=True,
             fan_p_ratio=0.125,
             activation="tanh",
-            use_layer_norm=False,
+            use_layer_norm=True,
             transformer_norm_style="pre",
             seed=17,
             max_seq_len=8,
@@ -210,7 +210,7 @@ class TestInverseTrainingArtifacts(unittest.TestCase):
         )
         for key in (
             "activation",
-            "is_fan",
+            "is_fanformer",
             "fan_p_ratio",
             "use_layer_norm",
             "transformer_norm_style",

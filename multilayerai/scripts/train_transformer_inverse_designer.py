@@ -1013,7 +1013,7 @@ def train_model(
         decoder_ff_hidden_dim=config.decoder_ff_hidden_dim,
         num_decoder_blocks=config.num_decoder_blocks,
         num_wavelengths=train_dataset.num_wavelengths,
-        is_fan=config.is_fan,
+        is_fanformer=config.is_fanformer,
         fan_p_ratio=config.fan_p_ratio,
         rta_mean=rta_mean,
         rta_std=rta_std,

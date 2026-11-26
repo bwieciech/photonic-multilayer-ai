@@ -15,7 +15,7 @@ class TestPredictorSelection(unittest.TestCase):
         self,
     ) -> None:
         # given
-        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False, None)
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False)
         with torch.no_grad():
             model.output_head[2].b.fill_(0.25)
         selection = PredictorSelection.restore(
@@ -43,7 +43,7 @@ class TestPredictorSelection(unittest.TestCase):
         self,
     ) -> None:
         # given
-        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False, None)
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False)
         early = {"best_validation_loss": 1.0, "stale_epochs": 3}
         legacy = PredictorSelection.restore(model, early, None, 7)
         # when
@@ -61,7 +61,7 @@ class TestPredictorSelection(unittest.TestCase):
         # given
         with FakeTensorMode():
             with torch.device("cuda"):
-                model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False, None)
+                model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2, False)
             self.assertEqual(model.output_head[2].b.device.type, "cuda")
             # when
             legacy = PredictorSelection.restore(
@@ -80,7 +80,7 @@ class TestPredictorSelection(unittest.TestCase):
         self,
     ) -> None:
         # given
-        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1, 2], 2, False, None)
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1, 2], 2, False)
         selection = PredictorSelection.restore(model, None, None, 4)
         self.assertFalse(selection.complete)
         self.assertFalse(
@@ -112,7 +112,7 @@ class TestPredictorSelection(unittest.TestCase):
         self,
     ) -> None:
         # given
-        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1, 2], 2, False, None)
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1, 2], 2, False)
         materials = torch.tensor([[0, 1, 2, 3]])
         thickness = torch.tensor([[0.0, 0.3, 0.1, 0.0]])
         selection = PredictorSelection.restore(model, None, None, 0)
@@ -139,7 +139,7 @@ class TestPredictorSelection(unittest.TestCase):
         self,
     ) -> None:
         # given
-        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1], 2, False, None)
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1], 2, False)
         # when / then
         with self.assertRaisesRegex(ValueError, "loss shape"):
             PredictorSelection.restore(model, {"best_validation_loss": [1]}, None, 2)

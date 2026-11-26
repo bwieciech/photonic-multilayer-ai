@@ -1,5 +1,5 @@
 import math
-from typing import Any, Literal, Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import einops
 import torch
@@ -8,6 +8,11 @@ from torch import Tensor
 from numpy.typing import NDArray
 
 from multilayerai.activation import DEFAULT_ACTIVATION, get_activation_instance
+from multilayerai.configuration.transformer_architecture import (
+    DEFAULT_FAN_P_RATIO,
+    TransformerNormStyle,
+    resolve_transformer_norm_style,
+)
 from multilayerai.model.abstract_inverse_designer import (
     AbstractInverseDesigner,
     InverseDesignerDecodeOutput,
@@ -60,8 +65,6 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         decoder_ff_hidden_dim: int,
         num_decoder_blocks: int,
         num_wavelengths: int,
-        is_fan: bool,
-        fan_p_ratio: Optional[float],
         rta_mean: Union[Tensor, NDArray[Any]],
         rta_std: Union[Tensor, NDArray[Any]],
         thickness_mean: Union[Tensor, float],
@@ -71,10 +74,12 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         max_seq_len: int = 32,
         activation: str = DEFAULT_ACTIVATION,
         use_layer_norm: bool = True,
-        transformer_norm_style: Literal["post", "pre"] = "post",
+        transformer_norm_style: Optional[TransformerNormStyle] = None,
         num_encoder_blocks: Optional[int] = 0,
         encoder_num_heads: Optional[int] = None,
         encoder_ff_hidden_dim: Optional[int] = None,
+        is_fanformer: bool = False,
+        fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
     ) -> None:
         super().__init__()
 
@@ -87,9 +92,9 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         self.decoder_ff_hidden_dim = decoder_ff_hidden_dim
         self.embedding_size = embedding_size
         self.max_seq_len = max_seq_len
-        if transformer_norm_style not in {"post", "pre"}:
-            raise ValueError("transformer_norm_style must be 'post' or 'pre'.")
-        self.transformer_norm_style = transformer_norm_style
+        self.transformer_norm_style = resolve_transformer_norm_style(
+            transformer_norm_style, is_fanformer, use_layer_norm
+        )
         self.register_buffer("rta_mean", torch.as_tensor(rta_mean, dtype=torch.float32))
         self.register_buffer("rta_std", torch.as_tensor(rta_std, dtype=torch.float32))
         self.register_buffer(
@@ -131,10 +136,10 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                         self.encoder_num_heads,
                         self.encoder_ff_hidden_dim,
                         activation,
-                        is_fan,
+                        is_fanformer,
                         fan_p_ratio,
                         use_layer_norm,
-                        transformer_norm_style,
+                        self.transformer_norm_style,
                     )
                     for _ in range(self.num_encoder_blocks)
                 ]
@@ -154,10 +159,10 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                     decoder_num_heads,
                     decoder_ff_hidden_dim,
                     activation,
-                    is_fan,
+                    is_fanformer,
                     fan_p_ratio,
                     use_layer_norm,
-                    transformer_norm_style,
+                    self.transformer_norm_style,
                 )
                 for _ in range(num_decoder_blocks)
             ]

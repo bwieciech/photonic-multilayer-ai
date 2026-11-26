@@ -13,13 +13,16 @@ class HeadOutPatchSpec(TypedDict):
 
 
 class MultiheadAttention(nn.Module):
+
     def __init__(
         self,
         embed_dim: int,
         n_heads: int,
         n_instances: Optional[int] = None,
         init_range: float = 0.02,
-    ):
+        *,
+        bias: bool = True,
+    ) -> None:
         super().__init__()
         assert (
             embed_dim % n_heads == 0
@@ -29,32 +32,17 @@ class MultiheadAttention(nn.Module):
         self.n_instances = n_instances
         self.head_dim = head_dim = embed_dim // n_heads
 
-        if n_instances is None:
-            self.W_Q = nn.Parameter(torch.empty((n_heads, embed_dim, head_dim)))
-            self.W_K = nn.Parameter(torch.empty((n_heads, embed_dim, head_dim)))
-            self.W_V = nn.Parameter(torch.empty((n_heads, embed_dim, head_dim)))
-            self.W_O = nn.Parameter(torch.empty((n_heads, head_dim, embed_dim)))
-            self.b_Q = nn.Parameter(torch.zeros((n_heads, head_dim)))
-            self.b_K = nn.Parameter(torch.zeros((n_heads, head_dim)))
-            self.b_V = nn.Parameter(torch.zeros((n_heads, head_dim)))
-            self.b_O = nn.Parameter(torch.zeros(embed_dim))
-        else:
-            self.W_Q = nn.Parameter(
-                torch.empty((n_instances, n_heads, embed_dim, head_dim))
-            )
-            self.W_K = nn.Parameter(
-                torch.empty((n_instances, n_heads, embed_dim, head_dim))
-            )
-            self.W_V = nn.Parameter(
-                torch.empty((n_instances, n_heads, embed_dim, head_dim))
-            )
-            self.W_O = nn.Parameter(
-                torch.empty((n_instances, n_heads, head_dim, embed_dim))
-            )
-            self.b_Q = nn.Parameter(torch.zeros((n_instances, n_heads, head_dim)))
-            self.b_K = nn.Parameter(torch.zeros((n_instances, n_heads, head_dim)))
-            self.b_V = nn.Parameter(torch.zeros((n_instances, n_heads, head_dim)))
-            self.b_O = nn.Parameter(torch.zeros(n_instances, embed_dim))
+        prefix = () if n_instances is None else (n_instances,)
+        projection_shape = (*prefix, n_heads, embed_dim, head_dim)
+        bias_shape = (*prefix, n_heads, head_dim)
+        self.W_Q = nn.Parameter(torch.empty(projection_shape))
+        self.W_K = nn.Parameter(torch.empty(projection_shape))
+        self.W_V = nn.Parameter(torch.empty(projection_shape))
+        self.W_O = nn.Parameter(torch.empty(*prefix, n_heads, head_dim, embed_dim))
+        self.b_Q = nn.Parameter(torch.zeros(bias_shape)) if bias else None
+        self.b_K = nn.Parameter(torch.zeros(bias_shape)) if bias else None
+        self.b_V = nn.Parameter(torch.zeros(bias_shape)) if bias else None
+        self.b_O = nn.Parameter(torch.zeros(*prefix, embed_dim)) if bias else None
         nn.init.normal_(self.W_Q, std=init_range)
         nn.init.normal_(self.W_K, std=init_range)
         nn.init.normal_(self.W_V, std=init_range)
@@ -72,6 +60,18 @@ class MultiheadAttention(nn.Module):
         self.value_override: Optional[Tensor] = None
         self.head_out_override: Optional[Tensor] = None
         self.head_out_patch_spec: Optional[HeadOutPatchSpec] = None
+
+    def _project(self, x: Tensor, weight: Tensor, bias: Optional[Tensor]) -> Tensor:
+        projected = einops.einsum(
+            x,
+            weight,
+            (
+                "batch pos embed_dim, n_heads embed_dim head_dim -> batch pos n_heads head_dim"
+                if self.n_instances is None
+                else "batch n_instances pos embed_dim, n_instances n_heads embed_dim head_dim -> batch pos n_instances n_heads head_dim"
+            ),
+        )
+        return projected if bias is None else projected + bias
 
     def forward(
         self,
@@ -103,42 +103,9 @@ class MultiheadAttention(nn.Module):
         if not bool(want_head_out_store):
             self.last_head_out = None
 
-        Q = (
-            einops.einsum(
-                query,
-                self.W_Q,
-                (
-                    "batch pos embed_dim, n_heads embed_dim head_dim -> batch pos n_heads head_dim"
-                    if self.n_instances is None
-                    else "batch n_instances pos embed_dim, n_instances n_heads embed_dim head_dim -> batch pos n_instances n_heads head_dim"
-                ),
-            )
-            + self.b_Q
-        )
-        K = (
-            einops.einsum(
-                key,
-                self.W_K,
-                (
-                    "batch pos embed_dim, n_heads embed_dim head_dim -> batch pos n_heads head_dim"
-                    if self.n_instances is None
-                    else "batch n_instances pos embed_dim, n_instances n_heads embed_dim head_dim -> batch pos n_instances n_heads head_dim"
-                ),
-            )
-            + self.b_K
-        )
-        V = (
-            einops.einsum(
-                value,
-                self.W_V,
-                (
-                    "batch pos embed_dim, n_heads embed_dim head_dim -> batch pos n_heads head_dim"
-                    if self.n_instances is None
-                    else "batch n_instances pos embed_dim, n_instances n_heads embed_dim head_dim -> batch pos n_instances n_heads head_dim"
-                ),
-            )
-            + self.b_V
-        )
+        Q = self._project(query, self.W_Q, self.b_Q)
+        K = self._project(key, self.W_K, self.b_K)
+        V = self._project(value, self.W_V, self.b_V)
         if self.value_override is not None:
             if self.value_override.shape != V.shape:
                 raise ValueError(
@@ -277,29 +244,17 @@ class MultiheadAttention(nn.Module):
                         )
                     head_out[:, :, head_index, positions, :] = replacement
 
-            if bool(want_value):
-                self.last_value = V.detach()
-            if bool(want_ov):
-                self.last_attention_output = OV.detach()
             if bool(want_head_out_store):
                 self.last_head_out = head_out.detach()
-
             if self.n_instances is None:
-                result = head_out.sum(dim=1) + self.b_O
-                return result
-
-            head_out_re = einops.rearrange(
-                head_out,
-                "batch n_instances n_heads pos embed_dim -> batch pos n_instances n_heads embed_dim",
-            )
-            result = head_out_re.sum(dim=3) + self.b_O
-            return einops.rearrange(
-                result,
-                "batch pos n_instances embed_dim -> batch n_instances pos embed_dim",
-            )
-
-        result = (
-            einops.einsum(
+                result = head_out.sum(dim=1)
+            else:
+                result = einops.rearrange(
+                    head_out.sum(dim=2),
+                    "batch n_instances pos embed_dim -> batch pos n_instances embed_dim",
+                )
+        else:
+            result = einops.einsum(
                 OV,
                 self.W_O,
                 (
@@ -308,9 +263,9 @@ class MultiheadAttention(nn.Module):
                     else "batch n_instances n_heads pos head_dim, n_instances n_heads head_dim embed_dim -> batch pos n_instances embed_dim"
                 ),
             )
-            + self.b_O
-        )
 
+        if self.b_O is not None:
+            result = result + self.b_O
         if bool(want_value):
             self.last_value = V.detach()
         if bool(want_ov):
