@@ -37,7 +37,10 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
                 with (
                     self.subTest(cached=cached),
                     RTADataset(
-                        path, cached, DatasetType.TRAIN, RTADatasetMode.TARGETS
+                        path,
+                        cache_data=cached,
+                        dataset_type=DatasetType.TRAIN,
+                        mode=RTADatasetMode.TARGETS,
                     ) as dataset,
                 ):
                     self.assertEqual(len(list(dataset)), 15)

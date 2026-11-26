@@ -5,7 +5,7 @@ import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -197,15 +197,16 @@ class TestInverseTrainingArtifacts(unittest.TestCase):
         wrapper_factory: Mock,
     ) -> None:
         self.assertEqual(
-            [call.args for call in dataset_factory.call_args_list],
+            dataset_factory.call_args_list,
             [
-                (config.dataset_path, True, DatasetType.TRAIN),
-                (config.dataset_path, True, DatasetType.VALIDATION),
+                call(
+                    config.dataset_path,
+                    cache_data=True,
+                    dataset_type=split,
+                    mode=RTADatasetMode.TARGETS,
+                )
+                for split in (DatasetType.TRAIN, DatasetType.VALIDATION)
             ],
-        )
-        self.assertEqual(
-            [call.kwargs for call in dataset_factory.call_args_list],
-            [{"mode": RTADatasetMode.TARGETS}] * 2,
         )
         for key in (
             "activation",

@@ -322,7 +322,11 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
         # when / then
         with self.assertRaises(ValueError) as context:
             _ = _normalize_state_dict_keys(state_dict)
-        self.assertIn("collision", str(context.exception))
+        self.assertEqual(
+            str(context.exception),
+            "Invalid checkpoint state_dict: mixed 'module.' prefix "
+            "collision: found both 'module.x' and 'x'.",
+        )
 
     def test_normalize_state_dict_keys_raises_on_mixed_prefix_collision_reversed_order(
         self,
@@ -361,7 +365,10 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
         # when / then
         with self.assertRaises(ValueError) as context:
             _ = _normalize_state_dict_keys(state_dict)
-        self.assertIn("collision", str(context.exception))
+        self.assertEqual(
+            str(context.exception),
+            "Invalid checkpoint state_dict: key collision while normalizing: x",
+        )
 
     def test_load_checkpoint_raises_clear_error_when_checkpoint_file_is_missing(
         self,

@@ -670,6 +670,42 @@ class TestTargetFamilyCounts(unittest.TestCase):
         self.assertEqual(counts.to_dict()["VALIDATION"]["retention"], 0)
         counts.validate()
 
+    def test_test_counts_roundtrip_and_supply_cross_split_totals(self) -> None:
+        # given
+        legacy = {
+            "TRAIN": make_raw_split_counts(retention=7),
+            "VALIDATION": make_raw_split_counts(retention=0),
+        }
+        new_counts = {**legacy, "TEST": make_raw_split_counts(retention=4)}
+        new_counts["TEST"]["F7"] = 3
+
+        # when
+        old = TargetFamilyCounts.from_dict(legacy)
+        new = TargetFamilyCounts.from_dict(new_counts)
+
+        # then
+        self.assertEqual(old.test.total_rows, 0)
+        self.assertEqual(new.to_dict()["TEST"], new_counts["TEST"])
+        self.assertEqual(new.total_retention_rows, old.total_retention_rows + 4)
+        self.assertEqual(
+            new.total_f0_rows, old.total_f0_rows + new_counts["TEST"]["F0"]
+        )
+        self.assertEqual(new.total_f7_rows, old.total_f7_rows + 3)
+
+    def test_each_split_validates_its_own_counts_when_constructed_directly(
+        self,
+    ) -> None:
+        # given
+        counts = make_family_counts()
+        invalid = replace(counts.test, retention_rows=-1)
+        # when / then
+        for name in ("train", "validation", "test"):
+            with (
+                self.subTest(split=name),
+                self.assertRaisesRegex(ValueError, "retention.*non-negative"),
+            ):
+                replace(counts, **{name: invalid}).validate()
+
     def test_from_dict_rejects_invalid_split_container_and_keys(self) -> None:
         # given
         valid_split = make_raw_split_counts()
@@ -680,7 +716,7 @@ class TestTargetFamilyCounts(unittest.TestCase):
                 {
                     "TRAIN": valid_split,
                     "VALIDATION": valid_split,
-                    "TEST": valid_split,
+                    "HOLDOUT": valid_split,
                 },
                 "unexpected split keys",
             ),

@@ -8,9 +8,15 @@ from torch.utils.data import DataLoader
 
 from multilayerai.utils.atomic import atomic_output_path
 from multilayerai.dataset import DatasetType, RTADataset, RTADatasetMode
+from multilayerai.evaluation.spectrum_overlap import (
+    audit_upstream_overlap,
+    inherited_datasets,
+)
+from multilayerai.utils.checkpoint_loading import load_checkpoint_file
 from multilayerai.evaluation.checkpoint_evaluation import (
     build_evaluation_wrapper,
-    build_model_from_checkpoint,
+    build_model_from_state,
+    checkpoint_dataset_path,
     load_run_configuration,
 )
 
@@ -25,23 +31,45 @@ def evaluate_checkpoint(
     decode: str,
     seed: int,
 ) -> Dict[str, Any]:
+    if max_batches < 0:
+        raise ValueError("max_batches must be non-negative.")
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config = load_run_configuration(run_dir, checkpoint_filename)
     with RTADataset(
         dataset_path,
-        False,
-        DatasetType[split],
+        cache_data=False,
+        dataset_type=DatasetType[split],
         mode=RTADatasetMode.TARGETS,
     ) as dataset:
+        if not len(dataset):
+            raise ValueError(f"Cannot evaluate an empty {split} split.")
         checkpoint_path = os.path.join(run_dir, checkpoint_filename)
-        model = build_model_from_checkpoint(config, dataset, checkpoint_path, device)
+        checkpoint = load_checkpoint_file(checkpoint_path, map_location="cpu")
+        model = build_model_from_state(config, dataset, device, checkpoint)
         wrapper = build_evaluation_wrapper(config, model, dataset, max_batches)
         dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
         with torch.no_grad():
             validation_reward, metrics = wrapper._evaluate_rewards(
                 model=model, dataloader=dataloader, greedy=(decode == "greedy")
             )
+        split_metrics = {"validation_reward": validation_reward}
+        if split == "TEST":
+            identity = dataset.dataset_id
+            references = inherited_datasets(
+                checkpoint,
+                checkpoint_dataset_path(config, checkpoint),
+                os.path.realpath(dataset_path),
+                identity,
+            )
+            split_metrics = {
+                "dataset_id": identity,
+                "epoch": checkpoint.get("epoch"),
+                "upstream_overlap": audit_upstream_overlap(
+                    dataset_path, references, expected_test_id=identity
+                ),
+                "test_reward": validation_reward,
+            }
     return {
         "run_dir": run_dir,
         "checkpoint": checkpoint_filename,
@@ -59,7 +87,9 @@ def evaluate_checkpoint(
         "num_decoder_blocks": config.num_decoder_blocks,
         "num_encoder_blocks": config.num_encoder_blocks,
         "learning_rate": config.learning_rate,
-        "validation_reward": validation_reward,
+        "num_rows": int(metrics["num_examples"]),
+        "reward": validation_reward,
+        **split_metrics,
         "metrics": {key: float(value) for key, value in metrics.items()},
     }
 
@@ -74,7 +104,7 @@ def main() -> None:
     parser.add_argument("--run-dir", type=str, required=True)
     parser.add_argument("--dataset-path", type=str, required=True)
     parser.add_argument(
-        "--split", choices=["TRAIN", "VALIDATION"], default="VALIDATION"
+        "--split", choices=[split.name for split in DatasetType], default="VALIDATION"
     )
     parser.add_argument(
         "--checkpoint-filename", type=str, default="best_checkpoint.pth"

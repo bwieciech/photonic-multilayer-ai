@@ -19,6 +19,29 @@ from multilayerai.targets.metadata_schema import FamilyId, Origin, Variant
 
 
 class TestHdf5Writer(unittest.TestCase):
+
+    def test_unknown_origin_sentinel_is_invalid_for_test_retention_rows(self) -> None:
+        # given
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            h5py.File(os.path.join(directory, "targets.hdf5"), "w") as writer,
+        ):
+            create_targets_dataset_file(
+                writer, np.arange(4, dtype=np.float32), {"Air": 0}, 2, {}
+            )
+            metadata = self._retention_metadata(1, DatasetType.TEST, np.array([5]))
+            metadata["retention_source_dataset_type"][:] = -1
+            # when / then
+            with self.assertRaises(ValueError) as context:
+                write_targets_chunk(
+                    writer, DatasetType.TEST, 0, self._target_rta(1, 4), metadata
+                )
+            self.assertEqual(
+                str(context.exception),
+                "Retention rows must set retention_source_dataset_type to a valid split ID. First failing row index: 0.",
+            )
+            self.assertEqual(writer["TEST"].attrs["num_rows"], 0)
+
     def _base_generator_config(self) -> Dict[str, Any]:
         return {
             "seed": 123,
@@ -121,7 +144,7 @@ class TestHdf5Writer(unittest.TestCase):
                 )
                 self.assertEqual(
                     json.loads(writer.attrs["dataset_type_to_index"]),
-                    {"TRAIN": 0, "VALIDATION": 1},
+                    {"TRAIN": 0, "VALIDATION": 1, "TEST": 2},
                 )
                 self.assertEqual(
                     json.loads(writer.attrs["generator_config_json"]), generator_config

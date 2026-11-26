@@ -6,7 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import h5py
 import numpy as np
@@ -121,7 +121,9 @@ class TestForwardTrainingResume(unittest.TestCase):
         config = TransformerRTAPredictorTrainingConfiguration(
             str(self.dataset), "runs", num_encoder_blocks=(0, 2), activation="tanh"
         )
-        with RTADataset(str(self.dataset), False, DatasetType.TRAIN) as dataset:
+        with RTADataset(
+            str(self.dataset), cache_data=False, dataset_type=DatasetType.TRAIN
+        ) as dataset:
             saved = {
                 "configuration": dict(asdict(config), num_encoder_blocks=[0, 2]),
                 "dataset_metadata": build_dataset_metadata(dataset),
@@ -212,10 +214,16 @@ class TestForwardTrainingResume(unittest.TestCase):
             str(filename), map_location="cuda", weights_only=True
         )
         self.assertEqual(
-            [call.args for call in data.call_args_list],
+            data.call_args_list,
             [
-                (str(self.dataset), True, DatasetType.TRAIN),
-                (str(self.dataset), True, DatasetType.VALIDATION),
+                call(
+                    str(self.dataset), cache_data=True, dataset_type=DatasetType.TRAIN
+                ),
+                call(
+                    str(self.dataset),
+                    cache_data=True,
+                    dataset_type=DatasetType.VALIDATION,
+                ),
             ],
         )
         for key, value in architecture.items():

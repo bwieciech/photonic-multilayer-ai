@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Set, Tuple, Union
 import numpy as np
 import torch
 
+from multilayerai.dataset.dataset_type import DatasetType
 from multilayerai.targets.parameter_bounds import TargetParameterBounds
 
 
@@ -23,7 +24,6 @@ FAMILY_COUNT_KEYS: Tuple[str, ...] = (
     "F7",
     "retention",
 )
-SPLIT_COUNT_KEYS: Tuple[str, ...] = ("TRAIN", "VALIDATION")
 _REQUIRED_F0_ALIASES: Set[str] = {"Ge", "Ag", "Si"}
 
 
@@ -195,15 +195,23 @@ class SplitFamilyCounts:
 class TargetFamilyCounts:
     train: SplitFamilyCounts
     validation: SplitFamilyCounts
+    test: SplitFamilyCounts = SplitFamilyCounts(0, 0, 0, 0, 0, 0, 0)
+
+    def by_split(self) -> Dict[DatasetType, SplitFamilyCounts]:
+        return {
+            DatasetType.TRAIN: self.train,
+            DatasetType.VALIDATION: self.validation,
+            DatasetType.TEST: self.test,
+        }
 
     @classmethod
     def from_dict(cls, raw_counts: Dict[str, Any]) -> "TargetFamilyCounts":
         if not isinstance(raw_counts, dict):
             raise ValueError("family_counts must be a dictionary.")
-        expected_keys = set(SPLIT_COUNT_KEYS)
+        expected_keys = {"TRAIN", "VALIDATION"}
         observed_keys = set(raw_counts)
         missing_keys = sorted(expected_keys - observed_keys)
-        unexpected_keys = sorted(observed_keys - expected_keys)
+        unexpected_keys = sorted(observed_keys - expected_keys - {"TEST"})
         if len(missing_keys) > 0:
             raise ValueError(f"family_counts is missing split keys: {missing_keys}.")
         if len(unexpected_keys) > 0:
@@ -215,28 +223,32 @@ class TargetFamilyCounts:
             validation=SplitFamilyCounts.from_dict(
                 "VALIDATION", raw_counts["VALIDATION"]
             ),
+            test=(
+                SplitFamilyCounts.from_dict("TEST", raw_counts["TEST"])
+                if "TEST" in raw_counts
+                else cls.test
+            ),
         )
 
     def validate(self) -> None:
-        self.train.validate()
-        self.validation.validate()
+        for counts in self.by_split().values():
+            counts.validate()
 
     @property
     def total_retention_rows(self) -> int:
-        return self.train.retention_rows + self.validation.retention_rows
+        return sum(counts.retention_rows for counts in self.by_split().values())
 
     @property
     def total_f0_rows(self) -> int:
-        return self.train.f0_rows + self.validation.f0_rows
+        return sum(counts.f0_rows for counts in self.by_split().values())
 
     @property
     def total_f7_rows(self) -> int:
-        return self.train.f7_rows + self.validation.f7_rows
+        return sum(counts.f7_rows for counts in self.by_split().values())
 
     def to_dict(self) -> Dict[str, Dict[str, int]]:
         return {
-            "TRAIN": self.train.to_dict(),
-            "VALIDATION": self.validation.to_dict(),
+            split.name: counts.to_dict() for split, counts in self.by_split().items()
         }
 
 
@@ -307,6 +319,7 @@ class TargetDatasetGenerationConfig:
     hard_edge_fraction: float = DEFAULT_HARD_EDGE_FRACTION
     strict_thickness_max_um: Optional[float] = None
     tmm_device: str = "cpu"
+    closest_neighbor_threshold: Optional[float] = None
 
     def __init__(
         self,
@@ -326,6 +339,7 @@ class TargetDatasetGenerationConfig:
         parameter_bounds: Union[
             TargetParameterBounds, _UnsetParameterBounds
         ] = _UNSET_PARAMETER_BOUNDS,
+        closest_neighbor_threshold: Optional[float] = None,
     ) -> None:
         resolved_family_parameter_bounds = _resolve_constructor_family_parameter_bounds(
             family_parameter_bounds=family_parameter_bounds,
@@ -346,6 +360,9 @@ class TargetDatasetGenerationConfig:
             standalone_dataset_metadata,
         )
         object.__setattr__(self, "max_chunk_size", max_chunk_size)
+        object.__setattr__(
+            self, "closest_neighbor_threshold", closest_neighbor_threshold
+        )
         object.__setattr__(self, "seed", seed)
         object.__setattr__(self, "hard_edge_fraction", hard_edge_fraction)
         object.__setattr__(
@@ -368,6 +385,7 @@ class TargetDatasetGenerationConfig:
             "input_dataset_path",
             "standalone_dataset_metadata",
             "max_chunk_size",
+            "closest_neighbor_threshold",
             "seed",
             "hard_edge_fraction",
             "strict_thickness_max_um",
@@ -404,6 +422,7 @@ class TargetDatasetGenerationConfig:
             standalone_dataset_metadata=standalone_metadata,
             max_chunk_size=raw_config.get("max_chunk_size", DEFAULT_MAX_CHUNK_SIZE),
             seed=raw_config.get("seed", 123),
+            closest_neighbor_threshold=raw_config.get("closest_neighbor_threshold"),
             hard_edge_fraction=raw_config.get(
                 "hard_edge_fraction", DEFAULT_HARD_EDGE_FRACTION
             ),
@@ -423,6 +442,13 @@ class TargetDatasetGenerationConfig:
 
     def validate(self) -> None:
         self.family_counts.validate()
+        threshold = self.closest_neighbor_threshold
+        if threshold is not None and (
+            not _is_real_number(threshold) or not -1 <= threshold <= 1
+        ):
+            raise ValueError(
+                "closest_neighbor_threshold must be a finite cosine similarity in [-1, 1] or null."
+            )
         if not isinstance(self.family_parameter_bounds, TargetParameterBounds):
             raise ValueError("family_parameter_bounds must use TargetParameterBounds.")
         self.family_parameter_bounds.validate()

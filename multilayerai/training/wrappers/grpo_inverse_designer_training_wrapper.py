@@ -307,7 +307,10 @@ class GRPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper)
     ) -> EvaluationOutput:
         model.eval()
         validation_reward, metrics = self._evaluate_rewards(
-            model=model, dataloader=dataloader, greedy=True
+            model=model,
+            dataloader=dataloader,
+            greedy=True,
+            full_split=(split.lower() == "test"),
         )
         return EvaluationOutput(
             split=split,
@@ -903,7 +906,11 @@ class GRPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper)
         )
 
     def _evaluate_rewards(
-        self, model: AbstractInverseDesigner, dataloader: DataLoader, greedy: bool
+        self,
+        model: AbstractInverseDesigner,
+        dataloader: DataLoader,
+        greedy: bool,
+        full_split: bool = False,
     ) -> Tuple[Optional[float], Dict[str, float]]:
         device = self._resolve_model_device(model)
         include_penalties_in_mean = (self._invalid_penalty != 0.0) or (
@@ -927,7 +934,8 @@ class GRPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper)
         with torch.no_grad():
             for batch in dataloader:
                 if (
-                    self._max_eval_batches is not None
+                    not full_split
+                    and self._max_eval_batches is not None
                     and batches_seen >= self._max_eval_batches
                 ):
                     break

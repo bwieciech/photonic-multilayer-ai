@@ -35,6 +35,7 @@ from tests.multilayerai.testutils.refractive_index_fixtures import (
 
 class RecordingChunkWriter:
     def __init__(self, max_chunk_size: int = 8):
+        self.similarity_filter = None
         self.max_chunk_size = max_chunk_size
         self.rows: List[Tuple[NDArray[np.float32], Mapping[str, Any]]] = []
 
@@ -421,6 +422,231 @@ class TestConfigEntrypoints(unittest.TestCase):
 
 
 class TestSyntheticRowGenerationHelpers(unittest.TestCase):
+    def test_batched_generators_reject_misaligned_filter_masks(self) -> None:
+        # given
+        writer = RecordingChunkWriter(max_chunk_size=2)
+        writer.similarity_filter = Mock(spec=module.SpectrumSimilarityFilter)
+        writer.similarity_filter.accept.return_value = np.array([True, False])
+        wavelengths = np.array([3.0, 4.0], dtype=np.float32)
+        # when / then
+        for generate in (
+            lambda: module.generate_f0_rows(
+                ValidF0BatchFamily(), 1, DatasetType.TEST, 2, wavelengths, None, writer
+            ),
+            lambda: module.generate_f7_rows(
+                ValidF7BatchFamily(), 1, DatasetType.TEST, 2, wavelengths, writer
+            ),
+        ):
+            with (
+                self.subTest(generate=generate),
+                self.assertRaisesRegex(ValueError, "zip"),
+            ):
+                generate()
+
+    def test_partial_batch_keeps_later_accepted_rows_and_their_parameters(self) -> None:
+        # given
+        wavelengths = np.array([3.0, 4.0], dtype=np.float32)
+        split = DatasetType.TEST
+        for family_id in (module.FamilyId.F0, module.FamilyId.F7):
+            with self.subTest(family=family_id):
+                writer = RecordingChunkWriter(max_chunk_size=2)
+                writer.similarity_filter = Mock(spec=module.SpectrumSimilarityFilter)
+                writer.similarity_filter.accept.side_effect = [
+                    np.array([False, True]),
+                    np.array([True]),
+                ]
+                if family_id == module.FamilyId.F0:
+                    family = ValidF0BatchFamily()
+                    module.generate_f0_rows(
+                        family, 2, split, 12, wavelengths, None, writer
+                    )
+                    key = "ge_top_um"
+                else:
+                    family = ValidF7BatchFamily()
+                    module.generate_f7_rows(family, 2, split, 12, wavelengths, writer)
+                    key = "center"
+                # then
+                expected = [
+                    family.sample_params(
+                        module.build_unpaired_rng(12, split, family_id, index)
+                    )[key]
+                    for index in (1, 2)
+                ]
+                self.assertEqual(
+                    [metadata[key] for _, metadata in writer.rows], expected
+                )
+
+    def test_conflict_with_either_pair_member_refills_both_variants(self) -> None:
+        # given
+        wavelengths = np.array([3.0, 4.0], dtype=np.float32)
+        blocked, first, second = [
+            np.tile(basis, (2, 1)) for basis in np.eye(3, dtype=np.float32)
+        ]
+        writer = RecordingChunkWriter()
+        writer.similarity_filter = module.SpectrumSimilarityFilter(
+            module.faiss.IndexFlatIP(6), 0.99
+        )
+        writer.similarity_filter.accept(blocked[None, :, :])
+        family = build_boxy_target_family_library()["F1"]
+
+        # when
+        with patch.object(
+            family,
+            "render",
+            side_effect=[blocked, second, first, blocked, first, second],
+        ):
+            module.generate_boxy_family_rows(
+                family,
+                module.FamilyId.F1,
+                2,
+                0.5,
+                DatasetType.TEST,
+                9,
+                wavelengths,
+                module.PairIdGenerator(),
+                writer,
+            )
+
+        # then
+        np.testing.assert_array_equal([row for row, _ in writer.rows], [first, second])
+        self.assertEqual([metadata["pair_id"] for _, metadata in writer.rows], [2, 2])
+
+    def test_saturated_generators_name_the_family_split_and_exact_attempt_budget(
+        self,
+    ) -> None:
+        # given
+        wavelengths = np.linspace(3, 14, 111, dtype=np.float32)
+        split = DatasetType.TEST
+        writer = RecordingChunkWriter(max_chunk_size=2)
+        writer.similarity_filter = module.SpectrumSimilarityFilter(
+            module.faiss.IndexFlatIP(333), -1
+        )
+        writer.similarity_filter.accept(np.full((1, 111, 3), 1 / 3, dtype=np.float32))
+        family = build_boxy_target_family_library()["F1"]
+        generators = [
+            (
+                "F0",
+                lambda: module.generate_f0_rows(
+                    ValidF0BatchFamily(), 2, split, 11, wavelengths, None, writer
+                ),
+                2,
+                200,
+            ),
+            (
+                "F7",
+                lambda: module.generate_f7_rows(
+                    ValidF7BatchFamily(), 2, split, 11, wavelengths, writer
+                ),
+                2,
+                200,
+            ),
+            (
+                "F6",
+                lambda: module.generate_smooth_family_rows(
+                    module.F6NarrowPeakFamily(),
+                    module.FamilyId.F6,
+                    2,
+                    split,
+                    11,
+                    wavelengths,
+                    writer,
+                ),
+                2,
+                100,
+            ),
+            (
+                "F1",
+                lambda: module.generate_boxy_family_rows(
+                    family,
+                    module.FamilyId.F1,
+                    2,
+                    0.0,
+                    split,
+                    11,
+                    wavelengths,
+                    module.PairIdGenerator(),
+                    writer,
+                ),
+                2,
+                100,
+            ),
+            (
+                "F1",
+                lambda: module.generate_boxy_family_rows(
+                    family,
+                    module.FamilyId.F1,
+                    4,
+                    0.5,
+                    split,
+                    11,
+                    wavelengths,
+                    module.PairIdGenerator(),
+                    writer,
+                ),
+                2,
+                100,
+            ),
+        ]
+
+        # when / then
+        for name, generate, requested, attempted in generators:
+            with (
+                self.subTest(name=name, generate=generate),
+                self.assertRaises(RuntimeError) as error,
+            ):
+                generate()
+            self.assertEqual(
+                str(error.exception),
+                f"No distinct {name} proposals in 100 consecutive batches for TEST: requested {requested}, accepted 0, attempted {attempted}.",
+            )
+            self.assertEqual(writer.rows, [])
+
+    def test_each_synthetic_family_replaces_rejected_proposals_and_preserves_pairs(
+        self,
+    ) -> None:
+        # given
+        writer = RecordingChunkWriter(max_chunk_size=1)
+        similarity_filter = Mock(spec=module.SpectrumSimilarityFilter)
+        writer.similarity_filter = similarity_filter
+        similarity_filter.accept.side_effect = [np.array([False]), np.array([True])] * 2
+        similarity_filter.accept_group.side_effect = [False, True] * 3
+        wavelengths = np.linspace(3, 14, 111, dtype=np.float32)
+        split = DatasetType.TEST
+
+        # when
+        module.generate_f0_rows(
+            ValidF0BatchFamily(), 1, split, 11, wavelengths, None, writer
+        )
+        module.generate_f7_rows(ValidF7BatchFamily(), 1, split, 11, wavelengths, writer)
+        module.generate_smooth_family_rows(
+            module.F6NarrowPeakFamily(),
+            module.FamilyId.F6,
+            1,
+            split,
+            11,
+            wavelengths,
+            writer,
+        )
+        module.generate_boxy_family_rows(
+            build_boxy_target_family_library()["F1"],
+            module.FamilyId.F1,
+            3,
+            0.5,
+            split,
+            11,
+            wavelengths,
+            module.PairIdGenerator(),
+            writer,
+        )
+
+        # then
+        self.assertEqual(len(writer.rows), 6)
+        self.assertEqual(similarity_filter.accept.call_count, 4)
+        self.assertEqual(similarity_filter.accept_group.call_count, 6)
+        self.assertEqual(
+            [metadata["pair_id"] for _, metadata in writer.rows], [-1, -1, -1, -1, 1, 1]
+        )
+
     def test_generate_f0_rows_batches_and_preserves_unclipped_parameters(self) -> None:
         # given
         family = ValidF0BatchFamily()
@@ -999,7 +1225,9 @@ class TestProvenanceAndOutputValidation(unittest.TestCase):
 
         # then
         self.assertEqual(payload["seed"], 23)
-        self.assertEqual(payload["split_sizes"], {"TRAIN": 0, "VALIDATION": 0})
+        self.assertEqual(
+            payload["split_sizes"], {"TRAIN": 0, "VALIDATION": 0, "TEST": 0}
+        )
         self.assertEqual(
             payload["per_family_allocations"], config.family_counts.to_dict()
         )
@@ -1174,8 +1402,10 @@ class TestProvenanceAndOutputValidation(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, expected_message):
                             module.validate_output_counts(
                                 writer,
-                                expected_train_rows=expected[0],
-                                expected_validation_rows=expected[1],
+                                {
+                                    DatasetType.TRAIN: expected[0],
+                                    DatasetType.VALIDATION: expected[1],
+                                },
                             )
 
 

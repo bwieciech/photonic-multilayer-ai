@@ -1,14 +1,23 @@
+import json
 import os
+import sys
 import tempfile
 import unittest
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
 
 import h5py
 import numpy as np
 
 from multilayerai.dataset import DatasetType, RTADataset, RTADatasetMode
-from multilayerai.scripts.subsample_target_dataset import subsample_target_dataset
+from multilayerai.scripts.subsample_target_dataset import (
+    main,
+    subsample_target_dataset,
+    subsample_split,
+)
 from tests.multilayerai.testutils.target_dataset_fixtures import (
     write_minimal_target_dataset,
 )
@@ -30,6 +39,95 @@ class TestSubsampleTargetDataset(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp_dir.cleanup()
 
+    def test_cli_writes_test_group_and_copies_custom_split_attributes(self) -> None:
+        # given
+        with h5py.File(self._source_path, "r+") as source:
+            source["TRAIN"].attrs["label"] = "development"
+        arguments = [
+            "subsample",
+            "--source",
+            self._source_path,
+            "--output",
+            self._output_path,
+            "--train-rows",
+            "1",
+            "--validation-rows",
+            "0",
+            "--test-rows",
+            "0",
+        ]
+
+        # when
+        with (
+            patch.object(sys, "argv", arguments),
+            redirect_stdout(StringIO()) as output,
+        ):
+            main()
+
+        # then
+        with h5py.File(self._output_path) as subset:
+            self.assertEqual(subset["TRAIN"].attrs["label"], "development")
+            self.assertEqual(subset["TEST"].attrs["num_rows"], 0)
+            self.assertEqual(
+                json.loads(subset.attrs["dataset_type_to_index"]),
+                {"TRAIN": 0, "VALIDATION": 1, "TEST": 2},
+            )
+        self.assertEqual(
+            output.getvalue().strip(),
+            f"Wrote {self._output_path}: TRAIN=1 rows, VALIDATION=0 rows, TEST=0",
+        )
+
+    def test_cli_help_and_output_identify_default_test_selection(self) -> None:
+        # given
+        arguments = [
+            "subsample",
+            "--source",
+            self._source_path,
+            "--output",
+            self._output_path,
+            "--train-rows",
+            "1",
+            "--validation-rows",
+            "0",
+        ]
+        with (
+            patch.object(sys, "argv", ["subsample", "--help"]),
+            redirect_stdout(StringIO()) as help_text,
+            self.assertRaises(SystemExit),
+        ):
+            main()
+
+        # when
+        with (
+            patch.object(sys, "argv", arguments),
+            redirect_stdout(StringIO()) as output,
+        ):
+            main()
+
+        # then
+        self.assertRegex(
+            help_text.getvalue(),
+            r"--test-rows TEST_ROWS\s+Defaults to the entire source TEST split\.\s",
+        )
+        self.assertEqual(
+            output.getvalue().strip(),
+            f"Wrote {self._output_path}: TRAIN=1 rows, VALIDATION=0 rows, TEST=all",
+        )
+
+    def test_legacy_empty_test_subsampling_returns_zero_written_rows(self) -> None:
+        # given
+        with (
+            h5py.File(self._source_path) as source,
+            h5py.File(self._output_path, "w") as subset,
+        ):
+            # when
+            written = subsample_split(
+                source, subset, "TEST", 0, np.random.default_rng(7), 1
+            )
+            # then
+            self.assertEqual(written, 0)
+            self.assertEqual(subset["TEST"].attrs["num_rows"], written)
+
     def test_subsample_writes_requested_row_counts_and_attributes(self):
         # given / when
         subsample_target_dataset(self._source_path, self._output_path, 6, 4, seed=1)
@@ -41,6 +139,71 @@ class TestSubsampleTargetDataset(unittest.TestCase):
             self.assertEqual(int(file.attrs["num_rows"]), 10)
             self.assertEqual(int(file.attrs["targets_schema_version"]), 1)
             self.assertEqual(int(file.attrs["max_layers"]), 4)
+
+    def test_subsample_preserves_test_by_default_and_selects_requested_test_rows(
+        self,
+    ) -> None:
+        # given
+        with h5py.File(self._source_path, "r+") as source:
+            source.attrs["dataset_id"] = "source"
+            source.copy("VALIDATION", "TEST")
+            source["TEST/num_layers=None/chunk_idx=0/dataset_type"][:] = 2
+            source.attrs["num_rows"] += 8
+
+        # when / then
+        for requested, expected in ((None, 8), (2, 2), (0, 0)):
+            with self.subTest(requested=requested):
+                subsample_target_dataset(
+                    self._source_path, self._output_path, 3, 1, 7, test_rows=requested
+                )
+                with h5py.File(self._output_path) as subset:
+                    self.assertEqual(subset.attrs["num_rows"], 4 + expected)
+                    self.assertEqual(subset["TEST"].attrs["num_rows"], expected)
+                    self.assertNotEqual(subset.attrs["dataset_id"], "source")
+                    self.assertEqual(
+                        subset.attrs["subsample_source_dataset_id"], "source"
+                    )
+                    if expected:
+                        chunk = subset["TEST/num_layers=None/chunk_idx=0"]
+                        np.testing.assert_array_equal(
+                            chunk["dataset_type"][:], np.full(expected, 2)
+                        )
+                        for spectrum, source_index in zip(
+                            chunk["RTA"], chunk["metadata/pair_id"], strict=True
+                        ):
+                            np.testing.assert_array_equal(
+                                spectrum, self._source_rta["VALIDATION"][source_index]
+                            )
+
+    def test_subsample_legacy_file_writes_empty_test_and_rejects_positive_test_request(
+        self,
+    ) -> None:
+        # given
+        subsample_target_dataset(self._source_path, self._output_path, 3, 1, 7)
+
+        # when / then
+        with self.assertRaisesRegex(ValueError, "missing TEST split"):
+            subsample_target_dataset(
+                self._source_path, self._output_path, 3, 1, 7, test_rows=1
+            )
+        with h5py.File(self._output_path) as subset:
+            self.assertEqual(subset["TEST"].attrs["num_rows"], 0)
+            self.assertIn("num_layers=None", subset["TEST"])
+
+    def test_invalid_source_test_row_count_cannot_replace_a_complete_subset(
+        self,
+    ) -> None:
+        # given
+        subsample_target_dataset(self._source_path, self._output_path, 1, 1, seed=1)
+        previous_output = Path(self._output_path).read_bytes()
+        with h5py.File(self._source_path, "r+") as source:
+            source.copy("VALIDATION", "TEST")
+            source["TEST"].attrs["num_rows"] = 9
+
+        # when / then
+        with self.assertRaisesRegex(ValueError, "TEST.*row count"):
+            subsample_target_dataset(self._source_path, self._output_path, 1, 1, seed=1)
+        self.assertEqual(Path(self._output_path).read_bytes(), previous_output)
 
     def test_subsample_rows_come_from_source_rows(self):
         # given / when
@@ -76,7 +239,10 @@ class TestSubsampleTargetDataset(unittest.TestCase):
                     (DatasetType.VALIDATION, validation),
                 ):
                     with RTADataset(
-                        self._output_path, False, split, mode=RTADatasetMode.TARGETS
+                        self._output_path,
+                        cache_data=False,
+                        dataset_type=split,
+                        mode=RTADatasetMode.TARGETS,
                     ) as dataset:
                         self.assertEqual(len(dataset), count)
 
@@ -87,6 +253,20 @@ class TestSubsampleTargetDataset(unittest.TestCase):
         with h5py.File(smaller_output, "r") as file:
             self.assertEqual(file.attrs["num_rows"], 2)
             self.assertEqual(file["VALIDATION"].attrs["num_rows"], 0)
+
+    def test_invalid_chunk_size_and_source_hardlink_fail_before_writing(self) -> None:
+        # given
+        os.link(self._source_path, self._output_path)
+        original = Path(self._source_path).read_bytes()
+
+        # when / then
+        with self.assertRaisesRegex(ValueError, "output_chunk_rows"):
+            subsample_target_dataset(
+                self._source_path, self._output_path, 0, 0, 0, output_chunk_rows=0
+            )
+        with self.assertRaisesRegex(ValueError, "different files"):
+            subsample_target_dataset(self._source_path, self._output_path, 0, 0, 0)
+        self.assertEqual(original, Path(self._source_path).read_bytes())
 
     def test_failed_validation_split_preserves_destination(self):
         output = Path(self._output_path)
@@ -149,12 +329,15 @@ class TestSubsampleTargetDataset(unittest.TestCase):
 
         # then
         train = RTADataset(
-            self._output_path, False, DatasetType.TRAIN, mode=RTADatasetMode.TARGETS
+            self._output_path,
+            cache_data=False,
+            dataset_type=DatasetType.TRAIN,
+            mode=RTADatasetMode.TARGETS,
         )
         validation = RTADataset(
             self._output_path,
-            False,
-            DatasetType.VALIDATION,
+            cache_data=False,
+            dataset_type=DatasetType.VALIDATION,
             mode=RTADatasetMode.TARGETS,
         )
         self.assertEqual(len(train), 6)

@@ -21,28 +21,48 @@ multilayer-generate-static --config-path configs/datasets/static.json
 multilayer-train --config-path configs/runs/sft.json
 ```
 
-The static configuration generates 1,048,576 training stacks and 262,144 validation stacks with 2–20 finite layers. It
-simulates each stack at normal incidence on a 111-point grid from 3 to 14 µm. The supervised fine-tuning (SFT) example
-trains for one epoch.
+The static configuration requests 1,048,576 training stacks, 262,144 validation stacks, and 262,144 test stacks with
+2–20 finite layers. It simulates each stack at normal incidence on a 111-point grid from 3 to 14 µm. The supervised
+fine-tuning (SFT) example trains for one epoch.
 Set `cache_data` to `false` in the training configuration to read samples from disk when the full dataset exceeds
 available memory. Paths in configuration files are relative to the working directory. The examples write datasets under
 `data/` and training runs under `runs/`.
 
-Within each split, the generator compares each candidate to the spectra accepted so far, including those in the same
-batch. The default allows up to five neighbors with cosine similarity strictly above 0.995. Set
-`max_num_neighbors_above_threshold` to `0` to reject the first such match, or set `closest_neighbor_threshold` to `null`
-to disable filtering.
+The generator compares each candidate's flattened R/T/A spectrum with every previously accepted spectrum, across
+all layer counts and splits, including earlier acceptances in the current batch. It rejects a candidate when its
+closest neighbor has cosine similarity strictly above `closest_neighbor_threshold` (default `0.995`). Equality passes.
+Set the threshold to `null` to disable filtering. Remove the retired `max_num_neighbors_above_threshold` field from
+older generation configs. A strict threshold can exhaust the distinct spectra available for a requested quota.
+While filtering, the generator retains the original float32 spectra in a temporary file to resolve comparisons
+close to the cutoff. Allow 12 bytes per wavelength per accepted row in temporary disk space, in addition to the
+in-memory nearest-neighbor index. At 111 wavelengths and 1,572,864 accepted rows this is about 1.95 GiB of temporary
+disk space.
+
+`num_test_structures` sets the TEST size and defaults to zero for older configs. Each split draws its layer-count
+histogram uniformly over the configured range. For exact counts, set `layer_counts_by_split`, for example
+`{"TEST": {"2": 16, "3": 16}}` when `num_test_structures` is 32. Split labels are shuffled without replacement within
+each layer count. The HDF5 file records the realized quotas, seed, threshold, and dataset ID. Generate a fresh static file
+and rebuild derived targets to obtain a new holdout. Existing two-split HDF5 files remain readable.
 
 The inverse designer and forward predictor default to GELU. Set the top-level `activation` field in the run JSON to
 `gelu`, `relu`, `sigmoid`, or `tanh`.
 
-The trainer prints the run directory under `runs/sft/` and saves the configuration, metrics, and checkpoints there.
-Replace `<run-id>` with the directory name printed by the trainer to evaluate the checkpoint on the validation split.
+Both trainers evaluate VALIDATION after each epoch. The inverse trainer selects the greatest validation reward.
+The forward trainer selects the lowest validation MSE for each model depth. `checkpoint.pth` holds resumable training
+state and `best_checkpoint.pth` contains the selected weights. At the epoch limit or after forward early stopping,
+the trainer evaluates the full nonempty TEST split and writes `test_metrics.json` when validation has selected
+available weights with a finite score. The inverse trainer's
+`max_eval_batches` cap applies to routine validation. Training on a legacy dataset without TEST skips final evaluation.
+
+For hyperparameter sweeps or intermediate training stages, set `evaluate_test_on_finish` to `false`. Select the run
+using VALIDATION. To run the trainer's final TEST protocol later, resume the selected run with
+`evaluate_test_on_finish` set to `true` and the same epoch limit. To evaluate an inverse model with the common L1
+checkpoint evaluator, replace `<run-id>` below with the run directory.
 
 ```bash
 RUN_DIR="runs/sft/<run-id>"
 multilayer-evaluate --run-dir "$RUN_DIR" --dataset-path data/static/dataset.hdf5 \
-    --checkpoint-filename checkpoint.pth --output runs/evaluation.json
+    --split TEST --checkpoint-filename best_checkpoint.pth --output runs/evaluation.json
 ```
 
 The JSON records the decoding mode, reward, and diagnostics. For comparisons across training objectives, checkpoint
@@ -75,10 +95,22 @@ complete, finite design.
 
 PPO, GRPO, and DPO can use the spectra in `data/static/dataset.hdf5` directly. To include synthetic targets, generate
 a target-only HDF5 dataset using the static dataset's material vocabulary and wavelength grid. The
-[target configuration](configs/datasets/targets.json) produces 1,048,576 training spectra and 262,144 validation spectra.
-In each split, 25% are synthetic notches (F4a), 25% are two-band profiles (F4b), and 50% are retained from the
-corresponding static split. The optional F1 family samples absorptance between 0.05 and 0.95 in each of its three bands
-by default.
+[target configuration](configs/datasets/targets.json) requests 1,048,576 training spectra, 262,144 validation spectra,
+and 262,144 test spectra. In each split, 25% are synthetic notches (F4a), 25% are two-band profiles (F4b), and 50% are
+retained from the corresponding static split. The optional F1 family samples absorptance between 0.05 and 0.95 in each
+of its three bands by default.
+
+Set target counts independently under `family_counts.TRAIN`, `family_counts.VALIDATION`, and `family_counts.TEST`.
+Retention rows record their original row index and come from the corresponding static split. Hard/smooth variants of
+a synthetic target belong to the same split. The shipped target recipe sets `closest_neighbor_threshold` to `null` to
+preserve its paired profiles. To enforce spectral separation across all target rows too, set a numeric threshold.
+Both members of a proposed pair must satisfy it against each other and previously accepted rows.
+Target subsampling retains the entire available TEST split by default. Use `--test-rows` to select a different count.
+
+When an inverse checkpoint was initialized from another dataset, its final TEST report includes an overlap audit
+against upstream TRAIN and VALIDATION rows. The audit uses the TEST dataset's threshold, falling back to the upstream
+dataset's threshold. Inspect `upstream_overlap` for matching TEST rows, unavailable source files, changed dataset IDs,
+or an unspecified threshold before interpreting the result.
 
 ```bash
 multilayer-generate-targets --config-path configs/datasets/targets.json

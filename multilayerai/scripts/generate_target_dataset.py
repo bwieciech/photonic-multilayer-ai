@@ -1,13 +1,18 @@
 import argparse
+from contextlib import closing, nullcontext
 import json
 import os
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import faiss
 import h5py
 import numpy as np
 from numpy.typing import NDArray
 
 from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.split_metadata import dataset_identity
+from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
+from multilayerai.targets.proposal_quota import TargetProposalQuota
 from multilayerai.utils.atomic import atomic_output_path
 from multilayerai.targets.generation_configuration import (
     DEFAULT_HARD_EDGE_FRACTION,
@@ -108,7 +113,9 @@ class TargetsChunkWriter:
         file: h5py.File,
         dataset_type: DatasetType,
         max_chunk_size: int,
+        similarity_filter: Optional[SpectrumSimilarityFilter] = None,
     ):
+        self.similarity_filter = similarity_filter
         self.file = file
         self.dataset_type = dataset_type
         self.max_chunk_size = int(max_chunk_size)
@@ -165,6 +172,11 @@ def load_generation_config(config_path: str) -> TargetDatasetGenerationConfig:
 
 def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     config.validate()
+    source_id = (
+        dataset_identity(config.input_dataset_path)
+        if config.input_dataset_path is not None
+        else None
+    )
     dataset_metadata = resolve_dataset_metadata(config)
     family_counts = config.family_counts
     f0_family = build_f0_family(config)
@@ -173,7 +185,12 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     )
     f6_family = F6NarrowPeakFamily(parameter_bounds=config.family_parameter_bounds.f6)
     f7_family = build_f7_family(config)
-    retention_results = sample_configured_retention_targets(config)
+    similarity_filter = None
+    if config.closest_neighbor_threshold is not None:
+        similarity_filter = SpectrumSimilarityFilter(
+            faiss.IndexFlatIP(len(dataset_metadata.wavelengths_um) * 3),
+            config.closest_neighbor_threshold,
+        )
 
     output_dir = os.path.dirname(config.output_dataset_path)
     if len(output_dir) > 0:
@@ -185,9 +202,13 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     )
 
     with (
+        closing(similarity_filter) if similarity_filter is not None else nullcontext(),
         atomic_output_path(config.output_dataset_path) as temporary_path,
         h5py.File(temporary_path, "w") as writer,
     ):
+        retention_results = sample_configured_retention_targets(
+            config, similarity_filter
+        )
         create_targets_dataset_file(
             file=writer,
             wavelengths_um=dataset_metadata.wavelengths_um,
@@ -196,39 +217,35 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
             generator_config=generator_config_payload,
         )
 
+        if config.input_dataset_path is not None:
+            if dataset_identity(config.input_dataset_path) != source_id:
+                raise ValueError(
+                    "The source dataset changed during retention sampling."
+                )
+            writer.attrs["source_dataset_id"] = source_id
         pair_id_generator = PairIdGenerator()
-        generate_split_rows(
-            config=config,
-            dataset_metadata=dataset_metadata,
-            family_counts=family_counts.train,
-            dataset_type=DatasetType.TRAIN,
-            f0_family=f0_family,
-            boxy_families=boxy_families,
-            f6_family=f6_family,
-            f7_family=f7_family,
-            retention_result=retention_results.get(DatasetType.TRAIN),
-            pair_id_generator=pair_id_generator,
-            file=writer,
-        )
-
-        generate_split_rows(
-            config=config,
-            dataset_metadata=dataset_metadata,
-            family_counts=family_counts.validation,
-            dataset_type=DatasetType.VALIDATION,
-            f0_family=f0_family,
-            boxy_families=boxy_families,
-            f6_family=f6_family,
-            f7_family=f7_family,
-            retention_result=retention_results.get(DatasetType.VALIDATION),
-            pair_id_generator=pair_id_generator,
-            file=writer,
-        )
+        for split, counts in family_counts.by_split().items():
+            generate_split_rows(
+                config=config,
+                dataset_metadata=dataset_metadata,
+                family_counts=counts,
+                dataset_type=split,
+                f0_family=f0_family,
+                boxy_families=boxy_families,
+                f6_family=f6_family,
+                f7_family=f7_family,
+                retention_result=retention_results.get(split),
+                pair_id_generator=pair_id_generator,
+                file=writer,
+                similarity_filter=similarity_filter,
+            )
 
         validate_output_counts(
-            writer=writer,
-            expected_train_rows=family_counts.train.total_rows,
-            expected_validation_rows=family_counts.validation.total_rows,
+            writer,
+            {
+                split: counts.total_rows
+                for split, counts in family_counts.by_split().items()
+            },
         )
 
     return config.output_dataset_path
@@ -260,6 +277,7 @@ def build_f7_family(
 
 def sample_configured_retention_targets(
     config: TargetDatasetGenerationConfig,
+    similarity_filter: Optional[SpectrumSimilarityFilter] = None,
 ) -> Dict[DatasetType, RetentionSamplingResult]:
     if config.family_counts.total_retention_rows == 0:
         return {}
@@ -271,6 +289,8 @@ def sample_configured_retention_targets(
         train_num_rows=config.family_counts.train.retention_rows,
         validation_num_rows=config.family_counts.validation.retention_rows,
         seed=retention_sampling_seed,
+        test_num_rows=config.family_counts.test.retention_rows,
+        similarity_filter=similarity_filter,
     )
 
 
@@ -286,11 +306,13 @@ def generate_split_rows(
     retention_result: Optional[RetentionSamplingResult],
     pair_id_generator: PairIdGenerator,
     file: h5py.File,
+    similarity_filter: Optional[SpectrumSimilarityFilter] = None,
 ) -> None:
     chunk_writer = TargetsChunkWriter(
         file=file,
         dataset_type=dataset_type,
         max_chunk_size=config.max_chunk_size,
+        similarity_filter=similarity_filter,
     )
     add_f0_rows_for_split(
         config=config,
@@ -461,10 +483,12 @@ def generate_f0_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     batch_size = resolve_f0_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
-    for batch_start in range(0, num_rows, batch_size):
-        batch_end = min(num_rows, batch_start + batch_size)
+    quota = TargetProposalQuota(
+        num_rows, dataset_type, FamilyId.F0, chunk_writer.similarity_filter
+    )
+    for candidates in quota.batches(batch_size):
         sampled_params_batch: List[TargetParams] = []
-        for unpaired_index in range(batch_start, batch_end):
+        for unpaired_index in candidates:
             rng = build_unpaired_rng(
                 seed=seed,
                 dataset_type=dataset_type,
@@ -491,7 +515,12 @@ def generate_f0_rows(
                 f"params_batch_size={len(sampled_params_batch)}, "
                 f"target_batch_rows={target_rta_batch.shape[0]}."
             )
-        for params, target_rta in zip(sampled_params_batch, target_rta_batch):
+        accepted = quota.accept_batch(target_rta_batch)
+        for params, target_rta, keep in zip(
+            sampled_params_batch, target_rta_batch, accepted, strict=True
+        ):
+            if not keep:
+                continue
             validate_generated_target(
                 target_rta=target_rta,
                 expected_wavelength_points=int(wavelengths_um.shape[0]),
@@ -515,7 +544,11 @@ def generate_smooth_family_rows(
     wavelengths_um: NDArray[np.float32],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    for unpaired_index in range(num_rows):
+    quota = TargetProposalQuota(
+        num_rows, dataset_type, family_id, chunk_writer.similarity_filter
+    )
+    for candidate in quota.batches(1):
+        unpaired_index = candidate.start
         rng = build_unpaired_rng(
             seed=seed,
             dataset_type=dataset_type,
@@ -533,6 +566,8 @@ def generate_smooth_family_rows(
             target_rta=target_rta,
             expected_wavelength_points=int(wavelengths_um.shape[0]),
         )
+        if not quota.accept_group(target_rta):
+            continue
         metadata_row = build_synthetic_metadata_row(
             family_id=family_id,
             variant=Variant.SMOOTH,
@@ -552,8 +587,10 @@ def generate_f7_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     batch_size = resolve_f7_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
-    for batch_start in range(0, num_rows, batch_size):
-        batch_end = min(num_rows, batch_start + batch_size)
+    quota = TargetProposalQuota(
+        num_rows, dataset_type, FamilyId.F7, chunk_writer.similarity_filter
+    )
+    for candidates in quota.batches(batch_size):
         sampled_params_batch = [
             f7_family.sample_params(
                 build_unpaired_rng(
@@ -563,7 +600,7 @@ def generate_f7_rows(
                     unpaired_index=unpaired_index,
                 )
             )
-            for unpaired_index in range(batch_start, batch_end)
+            for unpaired_index in candidates
         ]
         target_rta_batch = f7_family.render_batch(
             wavelengths_um=wavelengths_um,
@@ -577,7 +614,12 @@ def generate_f7_rows(
                 f"params_batch_size={len(sampled_params_batch)}, "
                 f"target_batch_rows={target_rta_batch.shape[0]}."
             )
-        for params, target_rta in zip(sampled_params_batch, target_rta_batch):
+        accepted = quota.accept_batch(target_rta_batch)
+        for params, target_rta, keep in zip(
+            sampled_params_batch, target_rta_batch, accepted, strict=True
+        ):
+            if not keep:
+                continue
             validate_generated_target(
                 target_rta=target_rta,
                 expected_wavelength_points=int(wavelengths_um.shape[0]),
@@ -642,7 +684,11 @@ def add_unpaired_smooth_rows(
     wavelengths_um: NDArray[np.float32],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    for unpaired_index in range(num_rows):
+    quota = TargetProposalQuota(
+        num_rows, dataset_type, family_id, chunk_writer.similarity_filter
+    )
+    for candidate in quota.batches(1):
+        unpaired_index = candidate.start
         rng = build_boxy_unpaired_rng(
             seed=seed,
             dataset_type=dataset_type,
@@ -661,6 +707,8 @@ def add_unpaired_smooth_rows(
             target_rta=target_rta,
             expected_wavelength_points=int(wavelengths_um.shape[0]),
         )
+        if not quota.accept_group(target_rta):
+            continue
         metadata_row = build_synthetic_metadata_row(
             family_id=family_id,
             variant=Variant.SMOOTH,
@@ -683,7 +731,10 @@ def add_paired_rows(
     edge_width_sampler: Callable[[np.random.Generator], float],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    for _ in range(num_pairs):
+    quota = TargetProposalQuota(
+        num_pairs, dataset_type, family_id, chunk_writer.similarity_filter
+    )
+    for _ in quota.batches(1):
         pair_id = pair_id_generator.next(dataset_type=dataset_type, family_id=family_id)
         rng = build_pair_rng(
             seed=seed,
@@ -715,6 +766,8 @@ def add_paired_rows(
             expected_wavelength_points=int(wavelengths_um.shape[0]),
         )
 
+        if not quota.accept_group(hard_target_rta, smooth_target_rta):
+            continue
         hard_metadata_row = build_synthetic_metadata_row(
             family_id=family_id,
             variant=Variant.HARD,
@@ -928,9 +981,14 @@ def build_generator_config_payload(
     return {
         "seed": int(config.seed),
         "split_sizes": {
-            DatasetType.TRAIN.name: int(family_counts.train.total_rows),
-            DatasetType.VALIDATION.name: int(family_counts.validation.total_rows),
+            split.name: counts.total_rows
+            for split, counts in family_counts.by_split().items()
         },
+        "closest_neighbor_threshold": (
+            None
+            if config.closest_neighbor_threshold is None
+            else float(config.closest_neighbor_threshold)
+        ),
         "per_family_allocations": family_counts.to_dict(),
         "parameter_bounds": build_parameter_bounds_payload(
             parameter_bounds=config.family_parameter_bounds
@@ -1013,30 +1071,19 @@ def build_parameter_bounds_payload(
 
 def validate_output_counts(
     writer: h5py.File,
-    expected_train_rows: int,
-    expected_validation_rows: int,
+    expected_rows: Dict[DatasetType, int],
 ) -> None:
-    observed_train_rows = int(writer[DatasetType.TRAIN.name].attrs["num_rows"])
-    observed_validation_rows = int(
-        writer[DatasetType.VALIDATION.name].attrs["num_rows"]
-    )
-    observed_total_rows = int(writer.attrs["num_rows"])
-
-    if observed_train_rows != expected_train_rows:
+    for split, expected in expected_rows.items():
+        observed = int(writer[split.name].attrs["num_rows"])
+        if observed != expected:
+            raise ValueError(
+                f"Written {split.name} row count mismatch. expected={expected}, observed={observed}."
+            )
+    observed = int(writer.attrs["num_rows"])
+    expected = sum(expected_rows.values())
+    if observed != expected:
         raise ValueError(
-            "Written TRAIN row count mismatch. "
-            f"expected={expected_train_rows}, observed={observed_train_rows}."
-        )
-    if observed_validation_rows != expected_validation_rows:
-        raise ValueError(
-            "Written VALIDATION row count mismatch. "
-            f"expected={expected_validation_rows}, observed={observed_validation_rows}."
-        )
-    if observed_total_rows != expected_train_rows + expected_validation_rows:
-        raise ValueError(
-            "Written total row count mismatch. "
-            f"expected={expected_train_rows + expected_validation_rows}, "
-            f"observed={observed_total_rows}."
+            f"Written total row count mismatch. expected={expected}, observed={observed}."
         )
 
 

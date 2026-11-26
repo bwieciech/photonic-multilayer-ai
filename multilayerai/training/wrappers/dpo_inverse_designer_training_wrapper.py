@@ -261,7 +261,7 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
     ) -> EvaluationOutput:
         model.eval()
         validation_reward, metrics = self._evaluate_rewards(
-            model=model, dataloader=dataloader
+            model=model, dataloader=dataloader, full_split=(split.lower() == "test")
         )
         return EvaluationOutput(
             split=split,
@@ -713,7 +713,10 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         return log_prob - torch.log(thickness_range)
 
     def _evaluate_rewards(
-        self, model: AbstractInverseDesigner, dataloader: DataLoader
+        self,
+        model: AbstractInverseDesigner,
+        dataloader: DataLoader,
+        full_split: bool = False,
     ) -> Tuple[Optional[float], Dict[str, float]]:
         device = self._resolve_model_device(model)
         include_penalties_in_mean = (self._invalid_penalty != 0.0) or (
@@ -737,7 +740,8 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         with torch.no_grad():
             for batch in dataloader:
                 if (
-                    self._max_eval_batches is not None
+                    not full_split
+                    and self._max_eval_batches is not None
                     and batches_seen >= self._max_eval_batches
                 ):
                     break

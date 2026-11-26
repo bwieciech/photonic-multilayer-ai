@@ -1,4 +1,6 @@
 import argparse
+import json
+import uuid
 import os
 from tempfile import TemporaryDirectory
 from typing import Dict, List
@@ -7,6 +9,8 @@ import h5py
 import numpy as np
 from numpy.typing import NDArray
 
+from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.split_metadata import file_splits, open_identified_dataset
 from multilayerai.schema.hdf5_keys import NUM_LAYERS_NONE_GROUP_KEY
 
 DEFAULT_OUTPUT_CHUNK_ROWS = 16384
@@ -24,6 +28,8 @@ def gather_split_rows(
         for key in chunk_keys
     ]
     chunk_offsets = np.concatenate(([0], np.cumsum(chunk_sizes)))
+    if chunk_offsets[-1] != split_group.attrs["num_rows"]:
+        raise ValueError(f"{split_group.name} row count differs from its chunk counts.")
 
     gathered: Dict[str, List[NDArray]] = {}
     for chunk_position, chunk_key in enumerate(chunk_keys):
@@ -84,6 +90,11 @@ def subsample_split(
     output_chunk_rows: int,
     shuffle_rows: bool = False,
 ) -> int:
+    if split_name == DatasetType.TEST.name and split_name not in source:
+        if num_rows:
+            raise ValueError(f"Requested {num_rows} rows from missing TEST split.")
+        write_split(destination, split_name, {}, {}, output_chunk_rows)
+        return 0
     source_split = source[split_name]
     total_source_rows = int(source_split.attrs["num_rows"])
     if not 0 <= num_rows <= total_source_rows:
@@ -114,6 +125,7 @@ def subsample_target_dataset(
     seed: int,
     output_chunk_rows: int = DEFAULT_OUTPUT_CHUNK_ROWS,
     shuffle_rows: bool = False,
+    test_rows: int | None = None,
 ) -> None:
     if output_chunk_rows <= 0:
         raise ValueError("output_chunk_rows must be positive.")
@@ -125,15 +137,34 @@ def subsample_target_dataset(
     os.makedirs(output_dir, exist_ok=True)
     with TemporaryDirectory(dir=output_dir) as temp_dir:
         temp_path = os.path.join(temp_dir, "subset.hdf5")
-        with h5py.File(source_path, "r") as source, h5py.File(temp_path, "w") as output:
+        with (
+            open_identified_dataset(source_path) as (source, source_id),
+            h5py.File(temp_path, "w") as output,
+        ):
+            splits = file_splits(source)
             for name, value in source.attrs.items():
                 if name != "num_rows":
                     output.attrs[name] = value
-            for split, count in (("TRAIN", train_rows), ("VALIDATION", validation_rows)):
+            output.attrs["subsample_source_dataset_id"] = source_id
+            output.attrs["dataset_id"] = uuid.uuid4().hex
+            output.attrs["dataset_type_to_index"] = json.dumps(
+                {split.name: split.value for split in DatasetType}
+            )
+            if test_rows is None:
+                test_rows = (
+                    int(source["TEST"].attrs["num_rows"])
+                    if DatasetType.TEST in splits
+                    else 0
+                )
+            for split, count in (
+                ("TRAIN", train_rows),
+                ("VALIDATION", validation_rows),
+                ("TEST", test_rows),
+            ):
                 subsample_split(
                     source, output, split, count, rng, output_chunk_rows, shuffle_rows
                 )
-            output.attrs["num_rows"] = train_rows + validation_rows
+            output.attrs["num_rows"] = train_rows + validation_rows + test_rows
         os.replace(temp_path, output_path)
 
 
@@ -150,6 +181,9 @@ def main() -> None:
     parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--train-rows", type=int, required=True)
     parser.add_argument("--validation-rows", type=int, required=True)
+    parser.add_argument(
+        "--test-rows", type=int, help="Defaults to the entire source TEST split."
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--output-chunk-rows", type=int, default=DEFAULT_OUTPUT_CHUNK_ROWS
@@ -163,12 +197,13 @@ def main() -> None:
         train_rows=args.train_rows,
         validation_rows=args.validation_rows,
         seed=args.seed,
+        test_rows=args.test_rows,
         output_chunk_rows=args.output_chunk_rows,
         shuffle_rows=args.shuffle_rows,
     )
     print(
         f"Wrote {args.output}: TRAIN={args.train_rows} rows, "
-        f"VALIDATION={args.validation_rows} rows"
+        f"VALIDATION={args.validation_rows} rows, TEST={args.test_rows if args.test_rows is not None else 'all'}"
     )
 
 

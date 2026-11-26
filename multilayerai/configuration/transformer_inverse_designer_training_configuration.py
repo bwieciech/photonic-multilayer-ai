@@ -96,6 +96,7 @@ class TransformerInverseDesignerTrainingConfiguration:
     load_checkpoint_dir: Optional[str] = None
     resume_checkpoint_dir: Optional[str] = None
     checkpoint_interval_epochs: float = 1.0
+    evaluate_test_on_finish: bool = True
 
     @classmethod
     def from_dict(cls, settings: Mapping[str, Any]) -> Self:
@@ -109,6 +110,8 @@ class TransformerInverseDesignerTrainingConfiguration:
         return cls.from_dict({"activation": "relu", **settings})
 
     def __post_init__(self) -> None:
+        if not isinstance(self.evaluate_test_on_finish, bool):
+            raise ValueError("evaluate_test_on_finish must be a boolean.")
         if self.seed < 0:
             raise ValueError("seed must be >= 0.")
         if self.train_batch_size <= 0:

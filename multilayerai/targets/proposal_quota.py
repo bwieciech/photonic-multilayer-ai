@@ -1,0 +1,56 @@
+from collections.abc import Iterator
+
+import numpy as np
+from numpy.typing import NDArray
+
+from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
+from multilayerai.targets.metadata_schema import FamilyId
+
+
+class TargetProposalQuota:
+    def __init__(
+        self,
+        requested: int,
+        split: DatasetType,
+        family: FamilyId,
+        similarity_filter: SpectrumSimilarityFilter | None,
+    ):
+        self.requested = requested
+        self.split = split
+        self.family = family
+        self.similarity_filter = similarity_filter
+        self.accepted = 0
+
+    def batches(self, batch_size: int) -> Iterator[range]:
+        attempted = 0
+        empty_batches = 0
+        while self.accepted < self.requested:
+            previous = self.accepted
+            count = min(batch_size, self.requested - previous)
+            yield range(attempted, attempted + count)
+            attempted += count
+            empty_batches = empty_batches + 1 if self.accepted == previous else 0
+            if empty_batches >= 100:
+                raise RuntimeError(
+                    f"No distinct {self.family.name} proposals in {empty_batches} consecutive "
+                    f"batches for {self.split.name}: requested {self.requested}, "
+                    f"accepted {self.accepted}, attempted {attempted}."
+                )
+
+    def accept_batch(self, spectra: NDArray[np.float32]) -> NDArray[np.bool_]:
+        if self.similarity_filter is None:
+            self.accepted += len(spectra)
+            return np.ones(len(spectra), dtype=bool)
+        mask = self.similarity_filter.accept(spectra)
+        self.accepted += int(mask.sum())
+        return mask
+
+    def accept_group(self, *spectra: NDArray[np.float32]) -> bool:
+        if (
+            self.similarity_filter is not None
+            and not self.similarity_filter.accept_group(np.stack(spectra))
+        ):
+            return False
+        self.accepted += 1
+        return True

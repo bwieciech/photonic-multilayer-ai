@@ -157,7 +157,9 @@ class TestTrainerCheckpointLoading(unittest.TestCase):
         # given
         with tempfile.TemporaryDirectory() as directory:
             config = build_configuration("sft", directory)
-            with RTADataset(config.dataset_path, False, DatasetType.TRAIN) as dataset:
+            with RTADataset(
+                config.dataset_path, cache_data=False, dataset_type=DatasetType.TRAIN
+            ) as dataset:
                 layers = int(dataset.max_layers)
             # when / then
             with self.assertRaises(ValueError) as error:
@@ -178,7 +180,9 @@ class TestTrainerCheckpointLoading(unittest.TestCase):
         # given
         with tempfile.TemporaryDirectory() as directory:
             config = build_configuration("sft", directory)
-            with RTADataset(config.dataset_path, False, DatasetType.TRAIN) as dataset:
+            with RTADataset(
+                config.dataset_path, cache_data=False, dataset_type=DatasetType.TRAIN
+            ) as dataset:
                 model = build_model(config, dataset)
             old_config = replace(
                 config, dataset_path=os.path.join(directory, "removed.hdf5")
@@ -229,7 +233,9 @@ class TestTrainerCheckpointLoading(unittest.TestCase):
     ) -> None:
         # given
         dataset_path, refractive_indices_dir = get_test_asset_paths()
-        dataset = RTADataset(dataset_path, False, DatasetType.TRAIN)
+        dataset = RTADataset(
+            dataset_path, cache_data=False, dataset_type=DatasetType.TRAIN
+        )
         refractive_indices_by_alias = (
             RefractiveIndexInfoCsvParser.build_refractive_index_map(
                 refractive_indices_dir

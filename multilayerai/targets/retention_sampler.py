@@ -1,11 +1,13 @@
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import h5py
 import numpy as np
 from numpy.typing import NDArray
 
 from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
 from multilayerai.targets.metadata_schema import PAIR_ID_NONE, FamilyId, Origin, Variant
 
 NUM_LAYERS_GROUP_PATTERN = re.compile(r"^num_layers=(\d+)$")
@@ -40,28 +42,32 @@ def sample_retention_targets(
     train_num_rows: int,
     validation_num_rows: int,
     seed: int,
+    test_num_rows: int = 0,
+    similarity_filter: Optional[SpectrumSimilarityFilter] = None,
 ) -> Dict[DatasetType, RetentionSamplingResult]:
-    seed_sequence = np.random.SeedSequence(seed)
-    train_seed_sequence, validation_seed_sequence = seed_sequence.spawn(2)
-    train_seed = int(train_seed_sequence.generate_state(1)[0])
-    validation_seed = int(validation_seed_sequence.generate_state(1)[0])
-
-    train_result = sample_retention_split(
-        input_dataset_path=input_dataset_path,
-        dataset_type=DatasetType.TRAIN,
-        num_rows=train_num_rows,
-        seed=train_seed,
-    )
-    validation_result = sample_retention_split(
-        input_dataset_path=input_dataset_path,
-        dataset_type=DatasetType.VALIDATION,
-        num_rows=validation_num_rows,
-        seed=validation_seed,
-    )
-    return {
-        DatasetType.TRAIN: train_result,
-        DatasetType.VALIDATION: validation_result,
+    split_counts = {
+        DatasetType.TRAIN: train_num_rows,
+        DatasetType.VALIDATION: validation_num_rows,
+        DatasetType.TEST: test_num_rows,
     }
+    seeds = np.random.SeedSequence(seed).spawn(len(split_counts))
+    results = {
+        split: sample_retention_split(
+            input_dataset_path,
+            split,
+            count,
+            int(split_seed.generate_state(1)[0]),
+            similarity_filter=similarity_filter,
+        )
+        for (split, count), split_seed in zip(split_counts.items(), seeds, strict=True)
+        if split != DatasetType.TEST or count != 0
+    }
+    if test_num_rows == 0:
+        results[DatasetType.TEST] = RetentionSamplingResult(
+            results[DatasetType.TRAIN].target_rta[:0],
+            _build_retention_metadata([], DatasetType.TEST),
+        )
+    return results
 
 
 def sample_retention_split(
@@ -69,6 +75,7 @@ def sample_retention_split(
     dataset_type: DatasetType,
     num_rows: int,
     seed: int,
+    similarity_filter: Optional[SpectrumSimilarityFilter] = None,
 ) -> RetentionSamplingResult:
     if num_rows < 0:
         raise ValueError(
@@ -87,6 +94,17 @@ def sample_retention_split(
             row_references_by_layer=row_references_by_layer,
             requested_num_rows=num_rows,
             rng=rng,
+            sample_filtered_layer=(
+                partial(
+                    _sample_filtered_layer,
+                    reader,
+                    dataset_type,
+                    num_wavelengths,
+                    similarity_filter,
+                )
+                if similarity_filter is not None
+                else None
+            ),
         )
         target_rta = _read_target_rta(
             reader=reader,
@@ -228,10 +246,48 @@ def _parse_numeric_chunk_idx_key(chunk_idx_key: str) -> Optional[int]:
     return int(match.group(1))
 
 
+def _sample_filtered_layer(
+    reader: h5py.File,
+    dataset_type: DatasetType,
+    num_wavelengths: int,
+    similarity_filter: SpectrumSimilarityFilter,
+    num_layers: int,
+    layer_reference: _LayerReference,
+    requested: int,
+    rng: np.random.Generator,
+) -> List[_RetentionRowReference]:
+    positions = rng.permutation(layer_reference.num_rows)
+    selected: List[_RetentionRowReference] = []
+    offset = 0
+    while len(selected) < requested and offset < len(positions):
+        count = min(512, requested - len(selected), len(positions) - offset)
+        candidates = _resolve_sampled_positions_to_row_references(
+            num_layers, positions[offset : offset + count], layer_reference
+        )
+        spectra = _read_target_rta(reader, candidates, num_wavelengths)
+        mask = similarity_filter.accept(spectra)
+        selected.extend(
+            row for row, accepted in zip(candidates, mask, strict=True) if accepted
+        )
+        offset += count
+    if len(selected) != requested:
+        raise ValueError(
+            f"Insufficient distinct retention spectra for {dataset_type.name}, {num_layers} layers: "
+            f"requested {requested}, accepted {len(selected)}, attempted {offset}."
+        )
+    return selected
+
+
 def _sample_row_references(
     row_references_by_layer: Dict[int, _LayerReference],
     requested_num_rows: int,
     rng: np.random.Generator,
+    sample_filtered_layer: Optional[
+        Callable[
+            [int, _LayerReference, int, np.random.Generator],
+            List[_RetentionRowReference],
+        ]
+    ] = None,
 ) -> List[_RetentionRowReference]:
     available_counts_by_layer = {
         num_layers: layer_reference.num_rows
@@ -259,6 +315,11 @@ def _sample_row_references(
         if rows_to_sample == 0:
             continue
         layer_reference = row_references_by_layer[num_layers]
+        if sample_filtered_layer is not None:
+            selected_row_references.extend(
+                sample_filtered_layer(num_layers, layer_reference, rows_to_sample, rng)
+            )
+            continue
         sampled_positions = np.sort(
             rng.choice(layer_reference.num_rows, size=rows_to_sample, replace=False)
         )

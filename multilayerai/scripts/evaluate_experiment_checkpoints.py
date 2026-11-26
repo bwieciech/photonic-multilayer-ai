@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 from multilayerai.evaluation.experiment_runs import pick_run_id
+from multilayerai.dataset.dataset_type import DatasetType
 
 
 def pid_alive(pid: int) -> bool:
@@ -39,7 +40,14 @@ def main() -> None:
     parser.add_argument("--runs-root", type=str, required=True)
     parser.add_argument("--dataset-path", type=str, required=True)
     parser.add_argument("--output-dir", type=str, required=True)
-    parser.add_argument("--max-batches", type=int, default=64)
+    parser.add_argument(
+        "--split", choices=[split.name for split in DatasetType], default="VALIDATION"
+    )
+    parser.add_argument(
+        "--max-batches",
+        type=int,
+        help="Defaults to all TEST batches or 64 batches for other splits.",
+    )
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--decode", choices=["greedy", "stochastic"], default="greedy")
     parser.add_argument("--name-filter", type=str, default="")
@@ -61,7 +69,8 @@ def main() -> None:
             continue
         if args.name_filter and args.name_filter not in name:
             continue
-        output_path = os.path.join(args.output_dir, f"{name}.json")
+        suffix = "" if args.split == "VALIDATION" else f".{args.split.lower()}"
+        output_path = os.path.join(args.output_dir, f"{name}{suffix}.json")
         if args.skip_existing and os.path.isfile(output_path):
             continue
         if (
@@ -85,10 +94,16 @@ def main() -> None:
                 os.path.join(experiment_dir, run_id),
                 "--dataset-path",
                 args.dataset_path,
+                "--split",
+                args.split,
                 "--batch-size",
                 str(args.batch_size),
                 "--max-batches",
-                str(args.max_batches),
+                str(
+                    args.max_batches
+                    if args.max_batches is not None
+                    else (0 if args.split == "TEST" else 64)
+                ),
                 "--decode",
                 args.decode,
                 "--output",

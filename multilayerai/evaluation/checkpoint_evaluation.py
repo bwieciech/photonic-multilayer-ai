@@ -1,7 +1,7 @@
 import json
 import os
 import warnings
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 import torch
 
@@ -12,9 +12,6 @@ from multilayerai.dataset import RTADataset
 from multilayerai.model.transformer.transformer_inverse_designer import (
     TransformerInverseDesigner,
 )
-from multilayerai.scripts.train_transformer_inverse_designer import (
-    _normalize_state_dict_keys,
-)
 from multilayerai.training.per_target.metadata import (
     build_dataset_metadata,
     load_checkpoint_dataset_metadata,
@@ -23,7 +20,10 @@ from multilayerai.training.per_target.metadata import (
 from multilayerai.training.wrappers.ppo_inverse_designer_training_wrapper import (
     PPOInverseDesignerTrainingWrapper,
 )
-from multilayerai.utils.checkpoint_loading import load_checkpoint_file
+from multilayerai.utils.checkpoint_loading import (
+    load_checkpoint_file,
+    normalize_state_dict_keys,
+)
 from multilayerai.utils.refractiveindex_info import RefractiveIndexInfoCsvParser
 
 
@@ -61,14 +61,30 @@ def build_model_from_checkpoint(
     dataset: RTADataset,
     checkpoint_path: str,
     device: torch.device,
+    checkpoint: Optional[Mapping[str, Any]] = None,
 ) -> TransformerInverseDesigner:
-    checkpoint = load_checkpoint_file(checkpoint_path, map_location=device)
-    if "dataset_metadata" in checkpoint or (
-        config.dataset_path and os.path.isfile(config.dataset_path)
-    ):
-        expected = load_checkpoint_dataset_metadata(
-            checkpoint, str(config.dataset_path)
-        )
+    if checkpoint is None:
+        checkpoint = load_checkpoint_file(checkpoint_path, map_location=device)
+    return build_model_from_state(config, dataset, device, checkpoint)
+
+
+def checkpoint_dataset_path(
+    config: TransformerInverseDesignerTrainingConfiguration,
+    checkpoint: Mapping[str, Any],
+) -> str:
+    saved = checkpoint.get("configuration") or {}
+    return str(saved.get("dataset_path") or config.dataset_path)
+
+
+def build_model_from_state(
+    config: TransformerInverseDesignerTrainingConfiguration,
+    dataset: RTADataset,
+    device: torch.device,
+    checkpoint: Mapping[str, Any],
+) -> TransformerInverseDesigner:
+    source_path = checkpoint_dataset_path(config, checkpoint)
+    if "dataset_metadata" in checkpoint or os.path.isfile(source_path):
+        expected = load_checkpoint_dataset_metadata(checkpoint, source_path)
         validate_dataset_metadata(build_dataset_metadata(dataset), expected)
     else:
         warnings.warn(
@@ -104,7 +120,7 @@ def build_model_from_checkpoint(
         encoder_num_heads=config.encoder_num_heads,
         encoder_ff_hidden_dim=config.encoder_ff_hidden_dim,
     ).to(device)
-    model.load_state_dict(_normalize_state_dict_keys(checkpoint["model_state_dict"]))
+    model.load_state_dict(normalize_state_dict_keys(checkpoint["model_state_dict"]))
     model.eval()
     return model
 

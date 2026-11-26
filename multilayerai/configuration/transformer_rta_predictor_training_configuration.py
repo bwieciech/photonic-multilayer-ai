@@ -25,3 +25,8 @@ class TransformerRTAPredictorTrainingConfiguration:
     fan_p_ratio: Optional[float] = None
     cache_data: bool = False
     resume_checkpoint_dir: Optional[str] = None
+    evaluate_test_on_finish: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.evaluate_test_on_finish, bool):
+            raise ValueError("evaluate_test_on_finish must be a boolean.")

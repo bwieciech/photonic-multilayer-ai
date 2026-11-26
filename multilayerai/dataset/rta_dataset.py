@@ -1,8 +1,11 @@
 import bisect
 import copy
 import json
+import mmap
+import os
 import re
 from enum import Enum
+from functools import cached_property
 from types import TracebackType
 from typing import Optional, Tuple, Dict, Any, List, NamedTuple, Type, Union
 
@@ -12,6 +15,7 @@ from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
 from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.split_metadata import file_splits, legacy_dataset_identity
 from multilayerai.schema.hdf5_keys import NUM_LAYERS_NONE_GROUP_KEY
 from multilayerai.utils.padding import pad_with
 
@@ -88,7 +92,7 @@ class RTADataset(Dataset):
         mode: RTADatasetMode = RTADatasetMode.FULL,
     ):
         self._dataset_path = dataset_path
-        self._reader = h5py.File(dataset_path, "r")
+        self._reader = self._open_reader()
         self._max_layers = self._reader.attrs["max_layers"]  # +2 for the inf layers
         self._materials_to_indices = {
             k: int(v)
@@ -276,6 +280,12 @@ class RTADataset(Dataset):
             thickness_std=thickness_std,
         )
 
+    @cached_property
+    def dataset_id(self) -> str:
+        if "dataset_id" in self._reader.attrs:
+            return str(self._reader.attrs["dataset_id"])
+        return legacy_dataset_identity(self._legacy_image)
+
     @property
     def wavelengths_um(self):
         return self._reader.attrs["wavelengths_um"]
@@ -323,6 +333,8 @@ class RTADataset(Dataset):
         if self._reader is not None:
             self._reader.close()
             self._reader = None
+        if self._legacy_image is not None:
+            self._legacy_image.close()
 
     def __enter__(self) -> "RTADataset":
         return self
@@ -340,11 +352,29 @@ class RTADataset(Dataset):
 
     def __getstate__(self) -> Dict[str, Any]:
         # Spawned workers open independent HDF5 readers in __setstate__.
-        return {**self.__dict__, "_reader": None}
+        return {**self.__dict__, "_reader": None, "_legacy_image": None}
 
     def __setstate__(self, state: Dict[str, Any]):
+        expected_snapshot = state.get("_snapshot")
         self.__dict__ = state
-        self._reader = h5py.File(self._dataset_path, "r")
+        self._reader = self._open_reader()
+        if expected_snapshot is not None and self._snapshot != expected_snapshot:
+            self.close()
+            raise ValueError("The dataset changed before its reader could be reopened.")
+
+    def _open_reader(self) -> h5py.File:
+        self._legacy_image = None
+        reader = h5py.File(self._dataset_path, "r")
+        if "dataset_id" in reader.attrs:
+            self._snapshot = str(reader.attrs["dataset_id"])
+            return reader
+        reader.close()
+        # Pin the legacy bytes so a later atomic replacement cannot change their hash.
+        with open(self._dataset_path, "rb") as data:
+            stat = os.fstat(data.fileno())
+            self._snapshot = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            self._legacy_image = mmap.mmap(data.fileno(), 0, access=mmap.ACCESS_READ)
+        return h5py.File(self._legacy_image, "r")
 
     def _create_index_mapping_sorted(
         self,
@@ -528,17 +558,18 @@ class RTADataset(Dataset):
                     target_rta=RTA[relative_index],
                 )
 
+    @staticmethod
+    def available_splits(dataset_path: str) -> Tuple[DatasetType, ...]:
+        with h5py.File(dataset_path, "r") as reader:
+            return file_splits(reader)
+
     def _resolve_dataset_keys(self) -> List[str]:
-        dataset_types = (
-            (self._dataset_type,) if self._dataset_type is not None else DatasetType
-        )
-        dataset_keys = []
-        for dataset_type in dataset_types:
-            dataset_key = dataset_type.name
-            if dataset_key not in self._reader:
-                raise ValueError(f"Missing split {dataset_key} in dataset.")
-            dataset_keys.append(dataset_key)
-        return dataset_keys
+        if self._dataset_type is None:
+            return [split.name for split in file_splits(self._reader)]
+        key = self._dataset_type.name
+        if key not in self._reader:
+            raise ValueError(f"Missing split {key} in dataset.")
+        return [key]
 
     def _validate_num_layers_schema(self) -> None:
         for dataset_key in self._dataset_keys:

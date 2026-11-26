@@ -3,6 +3,7 @@ import os
 import pickle
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -67,7 +68,10 @@ class TestCheckpointEvaluation(unittest.TestCase):
         dataset_path = os.path.join(self._temp_dir.name, "targets.hdf5")
         write_minimal_target_dataset(dataset_path)
         self._dataset = RTADataset(
-            dataset_path, False, DatasetType.VALIDATION, mode=RTADatasetMode.TARGETS
+            dataset_path,
+            cache_data=False,
+            dataset_type=DatasetType.VALIDATION,
+            mode=RTADatasetMode.TARGETS,
         )
         self._run_dir = os.path.join(self._temp_dir.name, "run")
         os.makedirs(self._run_dir)
@@ -214,7 +218,11 @@ class TestCheckpointEvaluation(unittest.TestCase):
         # given
         reference_model = self._build_reference_model()
         checkpoint_path = os.path.join(self._run_dir, "best_checkpoint.pth")
-        torch.save({"model_state_dict": reference_model.state_dict()}, checkpoint_path)
+        # A checkpoint saved on a different host may name a CUDA device absent here.
+        with patch("torch.serialization.location_tag", return_value="cuda:713"):
+            torch.save(
+                {"model_state_dict": reference_model.state_dict()}, checkpoint_path
+            )
         config = load_run_configuration(self._run_dir)
         target = torch.as_tensor(self._dataset[0].target_rta).unsqueeze(0)
         prefix = torch.tensor([[self._dataset.start_of_structure_idx]])
@@ -224,8 +232,14 @@ class TestCheckpointEvaluation(unittest.TestCase):
         rebuilt = build_model_from_checkpoint(
             config, self._dataset, checkpoint_path, torch.device("cpu")
         )
+        on_requested_device = build_model_from_checkpoint(
+            config, self._dataset, checkpoint_path, torch.device("meta")
+        )
 
         # then
+        self.assertEqual(
+            next(on_requested_device.parameters()).device, torch.device("meta")
+        )
         self.assertFalse(rebuilt.training)
         rebuilt_state = rebuilt.state_dict()
         for key, value in reference_model.state_dict().items():

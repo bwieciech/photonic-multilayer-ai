@@ -9,6 +9,7 @@ import torch
 from multilayerai.utils.checkpoint_loading import (
     LEGACY_NUMPY_RNG_STATE_GLOBALS,
     load_checkpoint_file,
+    normalize_state_dict_keys,
 )
 from tests.multilayerai.testutils.unsafe_checkpoint_payload import (
     UnsafeCheckpointPayload,
@@ -16,6 +17,18 @@ from tests.multilayerai.testutils.unsafe_checkpoint_payload import (
 
 
 class TestLoadCheckpointFile(unittest.TestCase):
+    def test_single_distributed_parameter_loads_under_the_original_key(self) -> None:
+        # given
+        model = torch.nn.Linear(3, 1, bias=False)
+        weight = torch.tensor([[3.0, 2.0, 1.0]])
+        # when
+        model.load_state_dict(normalize_state_dict_keys({"module.weight": weight}))
+        # then
+        torch.testing.assert_close(
+            model(torch.tensor([[1.0, 2.0, 4.0]])), torch.tensor([[11.0]])
+        )
+        self.assertEqual(normalize_state_dict_keys({}), {})
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.checkpoint_path = os.path.join(self.temp_dir.name, "checkpoint.pth")

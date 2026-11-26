@@ -82,6 +82,80 @@ class TestMonitorMain(unittest.TestCase):
 
 
 class TestEvaluateExperimentCheckpointsMain(unittest.TestCase):
+
+    def test_split_controls_evaluation_budget_and_result_path(self) -> None:
+        # given
+        with tempfile.TemporaryDirectory() as directory:
+            runs = os.path.join(directory, "runs")
+            output = os.path.join(directory, "reports")
+            write_run_metrics(runs, "sft", [-0.2])
+            args = [
+                "evaluate",
+                "--runs-root",
+                runs,
+                "--dataset-path",
+                "data.hdf5",
+                "--output-dir",
+                output,
+            ]
+            for options, split, batches, filename in (
+                ([], "VALIDATION", "64", "sft.json"),
+                (
+                    ["--split", "TRAIN", "--max-batches", "3"],
+                    "TRAIN",
+                    "3",
+                    "sft.train.json",
+                ),
+                (
+                    ["--split", "TEST", "--max-batches", "2"],
+                    "TEST",
+                    "2",
+                    "sft.test.json",
+                ),
+            ):
+                # when
+                with (
+                    self.subTest(split=split),
+                    patch("sys.argv", args + options),
+                    patch("subprocess.check_call") as invoke,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    evaluate_checkpoints_main()
+                    command = invoke.call_args.args[0]
+                    # then
+                    self.assertEqual(command[command.index("--split") + 1], split)
+                    self.assertEqual(
+                        command[command.index("--max-batches") + 1], batches
+                    )
+                    self.assertEqual(
+                        command[command.index("--output") + 1],
+                        os.path.join(output, filename),
+                    )
+            for invalid in (["--split", "UNKNOWN"], ["--max-batches", "unbounded"]):
+                with (
+                    patch("sys.argv", args + invalid),
+                    patch("sys.stderr"),
+                    self.assertRaises(SystemExit),
+                ):
+                    evaluate_checkpoints_main()
+
+    def test_help_describes_the_default_batch_budget_on_test(self) -> None:
+        # given
+        output = io.StringIO()
+        # when
+        with (
+            patch("sys.argv", ["evaluate", "--help"]),
+            redirect_stdout(output),
+            self.assertRaises(SystemExit),
+        ):
+            evaluate_checkpoints_main()
+        # then
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn(
+            "--max-batches MAX_BATCHES Defaults to all TEST batches or 64 batches for other splits.",
+            help_text,
+        )
+
     def test_main_spawns_subprocess_per_finished_experiment(self):
         # given
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -102,6 +176,9 @@ class TestEvaluateExperimentCheckpointsMain(unittest.TestCase):
                 output_dir,
                 "--decode",
                 "stochastic",
+                "--split",
+                "TEST",
+                "--skip-existing",
             ]
 
             # when
@@ -119,6 +196,12 @@ class TestEvaluateExperimentCheckpointsMain(unittest.TestCase):
             self.assertEqual(check_call.call_count, 1)
             called_args = check_call.call_args[0][0]
             self.assertIn(run_dir, called_args)
+            self.assertEqual(called_args[called_args.index("--split") + 1], "TEST")
+            self.assertEqual(called_args[called_args.index("--max-batches") + 1], "0")
+            self.assertEqual(
+                called_args[called_args.index("--output") + 1],
+                os.path.join(output_dir, "grpo_16m_van.test.json"),
+            )
             self.assertEqual(
                 called_args[called_args.index("--decode") + 1], "stochastic"
             )

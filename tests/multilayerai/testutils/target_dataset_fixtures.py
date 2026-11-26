@@ -72,3 +72,14 @@ def write_minimal_target_dataset(
             written_rta[split_name] = np.concatenate(split_rta_parts)
         file.attrs["num_rows"] = total_rows
     return written_rta
+
+
+def float32_cutoff_pair() -> np.ndarray:
+    # The stored rows exceed 0.995, whereas a second float32 rounding to unit length puts them below it.
+    return np.array(
+        [
+            [[0.33742523, 0.32787895, 0.33469582], [0.15382676, 0.047522, 0.7986512]],
+            [[0.33241886, 0.38285217, 0.28472897], [0.20427765, 0.04506812, 0.7506542]],
+        ],
+        dtype=np.float32,
+    )

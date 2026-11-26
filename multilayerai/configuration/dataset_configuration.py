@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 
 @dataclass
@@ -26,5 +26,15 @@ class DatasetConfiguration:
     num_training_structures: int = 10_000
     num_validation_structures: int = 1_000
     closest_neighbor_threshold: Optional[float] = 0.995
-    max_num_neighbors_above_threshold: Optional[int] = 5
     random_seed: Optional[int] = 123
+    num_test_structures: int = 0
+    layer_counts_by_split: Optional[Dict[str, Dict[str, int]]] = None
+
+    @classmethod
+    def from_dict(cls, settings: Dict[str, Any]) -> "DatasetConfiguration":
+        if "max_num_neighbors_above_threshold" in settings:
+            raise ValueError(
+                "Remove max_num_neighbors_above_threshold from the dataset configuration. "
+                "closest_neighbor_threshold alone controls spectrum similarity."
+            )
+        return cls(**settings)

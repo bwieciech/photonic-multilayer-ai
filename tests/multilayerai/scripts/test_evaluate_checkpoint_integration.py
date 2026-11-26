@@ -1,16 +1,22 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import h5py
 import torch
 
 from multilayerai.dataset import DatasetType, RTADataset, RTADatasetMode
+from multilayerai.scripts import evaluate_inverse_designer_checkpoint as evaluator
+from multilayerai.training.per_target.metadata import build_dataset_metadata
 from multilayerai.model.transformer.transformer_inverse_designer import (
     TransformerInverseDesigner,
 )
 from multilayerai.scripts.evaluate_inverse_designer_checkpoint import (
     evaluate_checkpoint,
+    main as evaluate_checkpoint_main,
 )
 from tests.multilayerai.testutils.refractive_index_fixtures import (
     make_minimal_refractive_index_dir,
@@ -59,8 +65,8 @@ class TestEvaluationIntegration(unittest.TestCase):
             json.dump(configuration, file)
         dataset = RTADataset(
             self._dataset_path,
-            False,
-            DatasetType.VALIDATION,
+            cache_data=False,
+            dataset_type=DatasetType.VALIDATION,
             mode=RTADatasetMode.TARGETS,
         )
         torch.manual_seed(3)
@@ -94,6 +100,177 @@ class TestEvaluationIntegration(unittest.TestCase):
         self._temp_dir.cleanup()
         self._refractive_indices_tmp.cleanup()
 
+    def test_requested_test_split_must_exist_and_have_rows(self) -> None:
+        # given
+        def evaluate_test():
+            return evaluate_checkpoint(
+                self._run_dir,
+                self._dataset_path,
+                "TEST",
+                "best_checkpoint.pth",
+                batch_size=3,
+                max_batches=0,
+                decode="greedy",
+                seed=0,
+            )
+
+        # when / then
+        with self.assertRaisesRegex(ValueError, "Missing split TEST"):
+            evaluate_test()
+        with h5py.File(self._dataset_path, "r+") as file:
+            test = file.create_group("TEST")
+            test.attrs["num_rows"] = 0
+            test.create_group("num_layers=None")
+        with self.assertRaisesRegex(ValueError, "empty TEST"):
+            evaluate_test()
+        with self.assertRaisesRegex(
+            ValueError, r"^max_batches must be non-negative\.$"
+        ):
+            evaluate_checkpoint(
+                self._run_dir,
+                self._dataset_path,
+                "TEST",
+                "best_checkpoint.pth",
+                batch_size=3,
+                max_batches=-1,
+                decode="greedy",
+                seed=0,
+            )
+
+    def test_standalone_test_evaluation_labels_reward_and_reports_entire_holdout(
+        self,
+    ) -> None:
+        # given
+        with h5py.File(self._dataset_path, "r+") as file:
+            file.copy("VALIDATION", "TEST")
+            file.attrs["dataset_id"] = "held-out"
+            file.attrs["num_rows"] += file["TEST"].attrs["num_rows"]
+            file["TEST/num_layers=None/chunk_idx=0/dataset_type"][:] = 2
+        parent_path = os.path.join(self._temp_dir.name, "upstream.hdf5")
+        write_minimal_target_dataset(parent_path)
+        with h5py.File(parent_path, "r+") as file:
+            file.attrs["dataset_id"] = "training-data"
+            file.attrs["generator_config_json"] = json.dumps(
+                {"closest_neighbor_threshold": 0.99}
+            )
+        checkpoint_path = os.path.join(self._run_dir, "best_checkpoint.pth")
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        checkpoint.update(epoch=7, configuration={"dataset_path": parent_path})
+        torch.save(checkpoint, checkpoint_path)
+        # when
+        output_path = os.path.join(self._temp_dir.name, "report.json")
+        arguments = [
+            "multilayer-evaluate",
+            "--run-dir",
+            self._run_dir,
+            "--dataset-path",
+            self._dataset_path,
+            "--split",
+            "TEST",
+            "--batch-size",
+            "3",
+            "--output",
+            output_path,
+        ]
+        with (
+            patch("sys.argv", arguments),
+            patch("builtins.print"),
+            patch.object(
+                RTADataset,
+                "_prepopulate_cache",
+                side_effect=AssertionError("TEST must stream from disk"),
+            ),
+            patch.object(
+                evaluator, "load_checkpoint_file", wraps=evaluator.load_checkpoint_file
+            ) as load,
+            patch.object(
+                evaluator,
+                "build_model_from_state",
+                wraps=evaluator.build_model_from_state,
+            ) as build,
+        ):
+            evaluate_checkpoint_main()
+        with open(output_path) as reader:
+            payload = json.load(reader)
+        # then
+        self.assertEqual(payload["split"], "TEST")
+        self.assertEqual(payload["reward"], payload["test_reward"])
+        self.assertEqual(payload["num_rows"], 8)
+        self.assertEqual(payload["dataset_id"], "held-out")
+        self.assertEqual(payload["epoch"], 7)
+        self.assertNotIn("validation_reward", payload)
+        load.assert_called_once_with(checkpoint_path, map_location="cpu")
+        self.assertEqual(
+            build.call_args.args[2],
+            torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+        )
+        (audit,) = payload["upstream_overlap"]
+        self.assertEqual(audit["dataset_id"], "training-data")
+        self.assertEqual(audit["dataset_path"], parent_path)
+        self.assertEqual(audit["matching_test_rows"], 8)
+
+    def test_default_cli_split_evaluates_validation_and_rejects_unknown_splits(
+        self,
+    ) -> None:
+        # given
+        output = os.path.join(self._temp_dir.name, "validation.json")
+        args = [
+            "multilayer-evaluate",
+            "--run-dir",
+            self._run_dir,
+            "--dataset-path",
+            self._dataset_path,
+            "--output",
+            output,
+        ]
+        # when
+        with patch("sys.argv", args), patch("builtins.print"):
+            evaluate_checkpoint_main()
+        # then
+        with open(output) as file:
+            report = json.load(file)
+        self.assertEqual(report["split"], "VALIDATION")
+        self.assertEqual(report["reward"], report["validation_reward"])
+        self.assertNotIn("test_reward", report)
+        with (
+            patch("sys.argv", args + ["--split", "UNKNOWN"]),
+            patch("sys.stderr"),
+            self.assertRaises(SystemExit),
+        ):
+            evaluate_checkpoint_main()
+
+    def test_relocated_copy_of_training_file_is_recognized_by_its_dataset_id(
+        self,
+    ) -> None:
+        # given
+        held_out = self._dataset_path + ".moved"
+        with h5py.File(self._dataset_path, "r+") as file:
+            file.copy("VALIDATION", "TEST")
+            file.attrs["num_rows"] += file["TEST"].attrs["num_rows"]
+            file["TEST/num_layers=None/chunk_idx=0/dataset_type"][:] = 2
+            file.attrs["dataset_id"] = "same-generation"
+        shutil.copyfile(self._dataset_path, held_out)
+        with RTADataset(
+            self._dataset_path,
+            cache_data=False,
+            dataset_type=DatasetType.TRAIN,
+            mode=RTADatasetMode.TARGETS,
+        ) as dataset:
+            metadata = build_dataset_metadata(dataset)
+            metadata.update(
+                dataset_id=dataset.dataset_id, dataset_path=self._dataset_path
+            )
+        path = os.path.join(self._run_dir, "best_checkpoint.pth")
+        checkpoint = torch.load(path, weights_only=True)
+        torch.save({**checkpoint, "dataset_metadata": metadata}, path)
+        # when
+        report = evaluate_checkpoint(
+            self._run_dir, held_out, "TEST", "best_checkpoint.pth", 3, 0, "greedy", 0
+        )
+        # then
+        self.assertEqual(report["dataset_id"], "same-generation")
+        self.assertEqual(report["upstream_overlap"], [])
+
     def test_evaluate_checkpoint_reports_reward_and_decode_metrics(self):
         # given / when
         payload = evaluate_checkpoint(
@@ -118,6 +295,78 @@ class TestEvaluationIntegration(unittest.TestCase):
         self.assertGreaterEqual(payload["validation_reward"], -1.0)
         self.assertIn("validity_rate", payload["metrics"])
         self.assertIn("decode_length_mean", payload["metrics"])
+
+    def test_atomic_replacement_after_scoring_cannot_supply_the_overlap_audit(
+        self,
+    ) -> None:
+        # given
+        with h5py.File(self._dataset_path, "r+") as file:
+            file.copy("VALIDATION", "TEST")
+            file.attrs["num_rows"] += file["TEST"].attrs["num_rows"]
+            file["TEST/num_layers=None/chunk_idx=0/dataset_type"][:] = 2
+            file.attrs["dataset_id"] = "scored"
+        replacement = self._dataset_path + ".new"
+        shutil.copyfile(self._dataset_path, replacement)
+        with h5py.File(replacement, "r+") as file:
+            file.attrs["dataset_id"] = "replacement"
+        inherit = evaluator.inherited_datasets
+
+        def replace_after_scoring(*args):
+            references = inherit(*args)
+            os.replace(replacement, self._dataset_path)
+            return references
+
+        # when / then
+        with (
+            patch.object(
+                evaluator, "inherited_datasets", side_effect=replace_after_scoring
+            ),
+            self.assertRaisesRegex(ValueError, "TEST dataset changed"),
+        ):
+            evaluate_checkpoint(
+                self._run_dir,
+                self._dataset_path,
+                "TEST",
+                "best_checkpoint.pth",
+                3,
+                0,
+                "greedy",
+                0,
+            )
+
+    def test_legacy_checkpoint_evaluated_on_another_file_audits_the_run_dataset(
+        self,
+    ) -> None:
+        # given
+        held_out = self._dataset_path + ".heldout"
+        shutil.copyfile(self._dataset_path, held_out)
+        with h5py.File(held_out, "r+") as file:
+            file.copy("VALIDATION", "TEST")
+            file.attrs["num_rows"] += file["TEST"].attrs["num_rows"]
+            file["TEST/num_layers=None/chunk_idx=0/dataset_type"][:] = 2
+            file.attrs["dataset_id"] = "heldout"
+        with h5py.File(self._dataset_path, "r+") as file:
+            file.attrs["dataset_id"] = "legacy-source"
+            file.attrs["generator_config_json"] = json.dumps(
+                {"closest_neighbor_threshold": 0.99}
+            )
+
+        # when
+        report = evaluate_checkpoint(
+            self._run_dir, held_out, "TEST", "best_checkpoint.pth", 3, 0, "greedy", 0
+        )
+
+        # then
+        (source,) = report["upstream_overlap"]
+        self.assertEqual(
+            (
+                source["dataset_id"],
+                source["dataset_path"],
+                source["matching_test_rows"],
+            ),
+            ("legacy-source", self._dataset_path, 8),
+        )
+        self.assertEqual(report["dataset_id"], "heldout")
 
     def test_evaluate_checkpoint_stochastic_decode_is_seed_deterministic(self):
         # given / when

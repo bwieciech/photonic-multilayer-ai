@@ -33,6 +33,19 @@
       "F6": 0,
       "F7": 0,
       "retention": 131072
+    },
+    "TEST": {
+      "F0": 0,
+      "F1": 0,
+      "F2": 0,
+      "F3": 0,
+      "F4a": 65536,
+      "F4b": 65536,
+      "F5": 0,
+      "F6": 0,
+      "F7": 0,
+      "retention": 131072
     }
-  }
+  },
+  "closest_neighbor_threshold": null
 }

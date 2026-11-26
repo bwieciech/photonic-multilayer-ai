@@ -346,6 +346,8 @@ class TestGenerationOrchestrationHelpers(unittest.TestCase):
             input_dataset_path="/tmp/source.hdf5",
             train_num_rows=2,
             validation_num_rows=3,
+            test_num_rows=0,
+            similarity_filter=None,
             seed=module.derive_split_seed(13, DatasetType.TRAIN, 97),
         )
 

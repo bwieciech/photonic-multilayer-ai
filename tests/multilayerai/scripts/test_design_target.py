@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,10 @@ class TestDesignTarget(unittest.TestCase):
     def test_best_of_n_design_can_be_resimulated_from_returned_stack(self):
         dataset_path, indices_dir = map(Path, get_test_asset_paths())
         with RTADataset(
-            str(dataset_path), False, DatasetType.TRAIN, mode=RTADatasetMode.TARGETS
+            str(dataset_path),
+            cache_data=False,
+            dataset_type=DatasetType.TRAIN,
+            mode=RTADatasetMode.TARGETS,
         ) as dataset:
             wavelengths = dataset.wavelengths_um
         reflectance = np.linspace(0.05, 0.50, len(wavelengths))
@@ -48,8 +52,15 @@ class TestDesignTarget(unittest.TestCase):
                 seed=5,
                 device="cpu",
             )
-            raw = design_target(**options)
-            best = design_target(**options, polish_steps=4)
+            with patch.object(
+                RTADataset,
+                "_prepopulate_cache",
+                side_effect=AssertionError(
+                    "single-target design must stream from disk"
+                ),
+            ):
+                raw = design_target(**options)
+                best = design_target(**options, polish_steps=4)
         self.assertGreater(best["valid_candidates"], 1)
         self.assertLessEqual(best["mae"], raw["mae"])
         self.assertLessEqual(best["mae"], best["raw_mae"])

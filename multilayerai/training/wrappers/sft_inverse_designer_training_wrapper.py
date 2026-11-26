@@ -195,7 +195,8 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         with torch.no_grad():
             for batch_index, batch in enumerate(dataloader):
                 if (
-                    self._max_eval_batches is not None
+                    split.lower() != "test"
+                    and self._max_eval_batches is not None
                     and batch_index >= self._max_eval_batches
                 ):
                     break
@@ -231,7 +232,10 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         }
 
         validation_reward, reward_metrics = self._evaluate_with_tmm(
-            model=model, dataloader=dataloader, device=device
+            model=model,
+            dataloader=dataloader,
+            device=device,
+            full_split=(split.lower() == "test"),
         )
         metrics.update(reward_metrics)
 
@@ -502,6 +506,7 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         model: AbstractInverseDesigner,
         dataloader: DataLoader,
         device: torch.device,
+        full_split: bool = False,
     ) -> Tuple[Optional[float], Dict[str, float]]:
         penalty_sum = 0.0
         finite_reward_sum = 0.0
@@ -522,7 +527,8 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         with torch.no_grad():
             for batch_index, batch in enumerate(dataloader):
                 if (
-                    self._max_eval_batches is not None
+                    not full_split
+                    and self._max_eval_batches is not None
                     and batch_index >= self._max_eval_batches
                 ):
                     break

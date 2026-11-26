@@ -7,6 +7,24 @@ from multilayerai.configuration.transformer_inverse_designer_training_configurat
 
 
 class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
+    def test_test_evaluation_requires_an_explicit_boolean(self) -> None:
+        # given
+        settings = dict(
+            dataset_path="data.hdf5",
+            refractive_indices_dir="indices",
+            output_path="runs",
+        )
+
+        # when / then
+        for value in ("false", 0, None):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "must be a boolean"),
+            ):
+                TransformerInverseDesignerTrainingConfiguration.from_dict(
+                    dict(settings, evaluate_test_on_finish=value)
+                )
+
     def test_new_and_legacy_settings_use_their_original_activation_defaults(
         self,
     ) -> None:

@@ -1,9 +1,11 @@
 import argparse
+from contextlib import closing, nullcontext
 import glob
 import json
 import os.path
-import time
 from collections import Counter
+from dataclasses import asdict
+from functools import partial
 from typing import Callable, Dict, Collection, Tuple, List
 
 import faiss
@@ -14,7 +16,15 @@ from numpy.typing import NDArray
 
 from multilayerai.configuration import DatasetConfiguration
 from multilayerai.configuration.dataset_configuration import MaterialConfiguration
-from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.static_split_plan import (
+    build_layer_quotas,
+    shuffle_split_labels,
+)
+from multilayerai.dataset.static_writer import (
+    StaticSplitWriter,
+    create_dataset_file_if_missing,
+    write_data as write_data,
+)
 from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
 from multilayerai.tmm_vectorized.tmm_vectorized import unpolarized_RT_vec
 from multilayerai.utils.atomic import atomic_output_path
@@ -29,7 +39,7 @@ def prepare_output_dataset_path(output_dir: str) -> str:
     dataset_path = os.path.join(output_dir, DATASET_FILENAME)
     if os.path.exists(dataset_path):
         raise FileExistsError(
-            f"{dataset_path} already exists. Each run appends both splits to this "
+            f"{dataset_path} already exists. Each run writes all splits to this "
             "file, so delete it or choose another output_dir before regenerating."
         )
     if len(output_dir) > 0:
@@ -42,6 +52,7 @@ def sample_structure(
     materials_to_indices: Dict[str, int],
     chosen_materials: Collection[str],
     num_layers: int,
+    rng: np.random.Generator | None = None,
 ) -> Tuple[List[int], List[Callable[[float], complex]], List[float]]:
     chosen_materials_no_air = [
         material for material in chosen_materials if material != "Air"
@@ -49,16 +60,17 @@ def sample_structure(
     if len(chosen_materials_no_air) == 0:
         raise ValueError("chosen_materials must contain at least one non-Air material.")
 
+    random = np.random if rng is None else rng
     output_materials = []
     output_refractive_indices = []
     output_thicknesses = []
     prev_material = None
     while len(output_materials) < num_layers:
-        material = np.random.choice(chosen_materials_no_air)
+        material = random.choice(chosen_materials_no_air)
         if prev_material is not None and material == prev_material:
             if len(chosen_materials_no_air) > 1:
                 continue
-        thickness = np.random.uniform(
+        thickness = random.uniform(
             available_material_configurations_by_alias[material].thickness_um_lo,
             available_material_configurations_by_alias[material].thickness_um_hi,
         )
@@ -73,8 +85,98 @@ def sample_structure(
     return output_materials, output_refractive_indices, output_thicknesses
 
 
+def simulate_structure_batch(
+    dataset_config: DatasetConfiguration,
+    available_materials_configurations_by_alias: Dict[str, MaterialConfiguration],
+    materials_to_indices: Dict[str, int],
+    available_materials_aliases: List[str],
+    wavelengths_um: Collection[float],
+    num_layers: int,
+    chunk_length: int,
+    rng: np.random.Generator,
+) -> Tuple[NDArray[int], NDArray[float], NDArray[float]]:
+    finite_aliases = [alias for alias in available_materials_aliases if alias != "Air"]
+    num_materials = rng.integers(
+        dataset_config.num_materials_lo,
+        dataset_config.num_materials_hi + 1,
+        chunk_length,
+    )
+    (
+        structures_materials,
+        structures_refractive_indices,
+        structures_thicknesses,
+    ) = list(
+        zip(
+            *[
+                sample_structure(
+                    available_materials_configurations_by_alias,
+                    materials_to_indices,
+                    rng.choice(
+                        (
+                            finite_aliases
+                            if num_materials_example == 1
+                            else available_materials_aliases
+                        ),
+                        num_materials_example,
+                        replace=False,
+                    ),
+                    num_layers,
+                    rng=rng,
+                )
+                for num_materials_example in num_materials
+            ]
+        )
+    )
+    inf_layer_aliases = rng.choice(
+        list(available_materials_aliases),
+        size=len(structures_materials),
+    )
+    structures_materials = pad_with(
+        np.array(structures_materials),
+        l_element=materials_to_indices["Air"],
+        r_element=np.array(
+            [materials_to_indices[alias] for alias in inf_layer_aliases]
+        )[..., np.newaxis],
+    )
+    structures_refractive_indices = pad_with(
+        np.array(structures_refractive_indices),
+        l_element=available_materials_configurations_by_alias[
+            "Air"
+        ].refractive_index_function,
+        r_element=np.array(
+            [
+                available_materials_configurations_by_alias[
+                    alias
+                ].refractive_index_function
+                for alias in inf_layer_aliases
+            ]
+        )[..., np.newaxis],
+    )
+    structures_thicknesses = pad_with(
+        np.array(structures_thicknesses),
+        l_element=np.inf,
+        r_element=np.inf,
+    )
+
+    results = unpolarized_RT_vec(
+        structures_refractive_indices,
+        structures_thicknesses,
+        0,
+        wavelengths_um,
+        device="cuda" if torch.cuda.is_available() else "cpu",
+    )
+    RTA = np.stack(
+        (
+            results["R"].squeeze(-1),
+            results["T"].squeeze(-1),
+            1 - results["R"].squeeze(-1) - results["T"].squeeze(-1),
+        ),
+        axis=-1,
+    )
+    return structures_materials, structures_thicknesses, RTA
+
+
 def generate_dataset(
-    dataset_type: DatasetType,
     dataset_config: DatasetConfiguration,
     available_materials_configurations_by_alias: Dict[str, MaterialConfiguration],
     materials_to_indices: Dict[str, int],
@@ -83,274 +185,100 @@ def generate_dataset(
     dataset_path: str | None = None,
 ) -> None:
     if dataset_path is None:
-        dataset_path = os.path.join(dataset_config.output_dir, DATASET_FILENAME)
-    with h5py.File(dataset_path, "a") as f:
-        create_dataset_file_if_missing(
-            f, wavelengths_um, dataset_config, materials_to_indices
-        )
-    if dataset_type == DatasetType.TRAIN:
-        num_structures = dataset_config.num_training_structures
-    elif dataset_type == DatasetType.VALIDATION:
-        num_structures = dataset_config.num_validation_structures
-    else:
-        raise ValueError(f"Dataset type: {dataset_type} not supported")
-
+        dataset_path = prepare_output_dataset_path(dataset_config.output_dir)
+    seed = np.random.SeedSequence(dataset_config.random_seed)
+    quota_rng, label_rng, layer_rng, simulation_rng = [
+        np.random.default_rng(stream) for stream in seed.spawn(4)
+    ]
+    quotas = build_layer_quotas(dataset_config, quota_rng)
+    labels = shuffle_split_labels(quotas, label_rng)
     similarity_filter = None
     if dataset_config.closest_neighbor_threshold is not None:
         similarity_filter = SpectrumSimilarityFilter(
-            faiss.IndexFlatIP(len(wavelengths_um) * 3),
+            faiss.IndexFlatIP(3 * len(wavelengths_um)),
             dataset_config.closest_neighbor_threshold,
-            dataset_config.max_num_neighbors_above_threshold,
         )
+    with (
+        closing(similarity_filter) if similarity_filter is not None else nullcontext(),
+        atomic_output_path(dataset_path, overwrite=False) as temporary_path,
+        h5py.File(temporary_path, "w") as file,
+    ):
+        create_dataset_file_if_missing(
+            file, wavelengths_um, dataset_config, materials_to_indices
+        )
+        file.attrs["generator_config_json"] = json.dumps(
+            {
+                **asdict(dataset_config),
+                "random_seed": seed.entropy,
+                "split_policy": "global_stratified_v1",
+                "layer_counts_by_split": {
+                    split.name: counts for split, counts in quotas.items()
+                },
+            }
+        )
+        writer = StaticSplitWriter(file, quotas, dataset_config.max_chunk_size)
+        simulate = partial(
+            simulate_structure_batch,
+            dataset_config,
+            available_materials_configurations_by_alias,
+            materials_to_indices,
+            available_materials_aliases,
+            wavelengths_um,
+            rng=simulation_rng,
+        )
+        fill_split_quotas(writer, labels, similarity_filter, layer_rng, simulate)
+        writer.verify_counts()
 
-    print(f"Generating {num_structures} rows for the {dataset_type.name} dataset")
-    finite_aliases = [alias for alias in available_materials_aliases if alias != "Air"]
-    structure_counts_by_num_layers = Counter(
-        np.random.randint(
-            dataset_config.num_layers_lo,
-            dataset_config.num_layers_hi + 1,
-            num_structures,
-        )
-    )
-    for num_layers, num_structures in sorted(structure_counts_by_num_layers.items()):
-        print(f"---> Generating {num_structures} structures with {num_layers} layers")
-        num_chunks = int(np.ceil(num_structures / dataset_config.max_chunk_size))
-        start = time.perf_counter()
-        for chunk_idx in range(num_chunks):
-            chunk_start = chunk_idx * dataset_config.max_chunk_size
-            chunk_end = min(
-                (chunk_idx + 1) * dataset_config.max_chunk_size, num_structures
+
+def fill_split_quotas(
+    writer: StaticSplitWriter,
+    labels: Dict[int, NDArray[np.int8]],
+    similarity_filter: SpectrumSimilarityFilter | None,
+    layer_rng: np.random.Generator,
+    simulate: Callable[[int, int], Tuple[NDArray[int], NDArray[float], NDArray[float]]],
+) -> None:
+    accepted = Counter()
+    attempted = Counter()
+    stalled = Counter()
+    active_layers = list(labels)
+    while active_layers:
+        layer_rng.shuffle(active_layers)
+        for layer in active_layers:
+            remaining = len(labels[layer]) - accepted[layer]
+            size = min(remaining, writer.chunk_size)
+            materials, thicknesses, spectra = simulate(layer, size)
+            attempted[layer] += size
+            mask = (
+                similarity_filter.accept(spectra)
+                if similarity_filter is not None
+                else np.ones(size, dtype=bool)
             )
-            chunk_length = chunk_end - chunk_start
-
-            accumulated_structures_materials = []
-            accumulated_structures_thicknesses = []
-            accumulated_RTA = []
-            rejected_batches = 0
-            while chunk_length > 0:
-                print(
-                    f"-> Chunk {chunk_idx + 1}/{num_chunks}. Remaining structures: {chunk_length}"
+            count = int(np.count_nonzero(mask))
+            if count:
+                start = accepted[layer]
+                writer.append(
+                    layer,
+                    labels[layer][start : start + count],
+                    materials[mask],
+                    thicknesses[mask],
+                    spectra[mask],
                 )
-                num_materials = np.random.randint(
-                    dataset_config.num_materials_lo,
-                    dataset_config.num_materials_hi + 1,
-                    chunk_length,
-                )
-                (
-                    structures_materials,
-                    structures_refractive_indices,
-                    structures_thicknesses,
-                ) = list(
-                    zip(
-                        *[
-                            sample_structure(
-                                available_materials_configurations_by_alias,
-                                materials_to_indices,
-                                np.random.choice(
-                                    finite_aliases
-                                    if num_materials_example == 1
-                                    else available_materials_aliases,
-                                    num_materials_example,
-                                    replace=False,
-                                ),
-                                num_layers,
-                            )
-                            for num_materials_example in num_materials
-                        ]
+                accepted[layer] += count
+                stalled[layer] = 0
+            elif similarity_filter is not None:
+                stalled[layer] += 1
+                if stalled[layer] >= MAX_CONSECUTIVE_REJECTED_BATCHES:
+                    raise RuntimeError(
+                        f"No spectra accepted in {stalled[layer]} consecutive batches for {layer} layers. "
+                        f"Requested {len(labels[layer])}, accepted {accepted[layer]}, attempted {attempted[layer]}. "
+                        f"closest_neighbor_threshold={similarity_filter.threshold}."
                     )
-                )
-                inf_layer_aliases = np.random.choice(
-                    list(available_materials_aliases),
-                    size=len(structures_materials),
-                )
-                structures_materials = pad_with(
-                    np.array(structures_materials),
-                    l_element=materials_to_indices["Air"],
-                    r_element=np.array(
-                        [materials_to_indices[alias] for alias in inf_layer_aliases]
-                    )[..., np.newaxis],
-                )
-                structures_refractive_indices = pad_with(
-                    np.array(structures_refractive_indices),
-                    l_element=available_materials_configurations_by_alias[
-                        "Air"
-                    ].refractive_index_function,
-                    r_element=np.array(
-                        [
-                            available_materials_configurations_by_alias[
-                                alias
-                            ].refractive_index_function
-                            for alias in inf_layer_aliases
-                        ]
-                    )[..., np.newaxis],
-                )
-                structures_thicknesses = pad_with(
-                    np.array(structures_thicknesses),
-                    l_element=np.inf,
-                    r_element=np.inf,
-                )
-
-                results = unpolarized_RT_vec(
-                    structures_refractive_indices,
-                    structures_thicknesses,
-                    0,
-                    wavelengths_um,
-                    device="cuda" if torch.cuda.is_available() else "cpu",
-                )
-                RTA = np.stack(
-                    (
-                        results["R"].squeeze(-1),
-                        results["T"].squeeze(-1),
-                        1 - results["R"].squeeze(-1) - results["T"].squeeze(-1),
-                    ),
-                    axis=-1,
-                )
-
-                if similarity_filter is not None:
-                    valid_mask = similarity_filter.accept(RTA)
-                    chunk_length -= valid_mask.sum()
-
-                    if valid_mask.any():
-                        rejected_batches = 0
-                        accumulated_structures_materials.append(
-                            structures_materials[valid_mask]
-                        )
-                        accumulated_structures_thicknesses.append(
-                            structures_thicknesses[valid_mask]
-                        )
-                        accumulated_RTA.append(RTA[valid_mask])
-                    else:
-                        rejected_batches += 1
-                        if rejected_batches >= MAX_CONSECUTIVE_REJECTED_BATCHES:
-                            raise RuntimeError(
-                                f"No spectra accepted in {rejected_batches} consecutive "
-                                f"batches for {dataset_type.name}, {num_layers} layers. "
-                                "Increase closest_neighbor_threshold or "
-                                "max_num_neighbors_above_threshold, or disable the "
-                                "similarity filter by setting closest_neighbor_threshold to null."
-                            )
-                else:
-                    accumulated_structures_materials.append(structures_materials)
-                    accumulated_structures_thicknesses.append(structures_thicknesses)
-                    accumulated_RTA.append(RTA)
-                    break
-
-            structures_materials = np.vstack(accumulated_structures_materials)
-            structures_thicknesses = np.vstack(accumulated_structures_thicknesses)
-            RTA = np.vstack(accumulated_RTA)
-
-            with h5py.File(dataset_path, "a") as f:
-                write_data(
-                    f,
-                    num_layers,
-                    chunk_idx,
-                    len(wavelengths_um),
-                    dataset_type,
-                    structures_materials,
-                    structures_thicknesses,
-                    RTA,
-                )
-        print(
-            f"=== Generated {num_structures} structures with {num_layers} layers in {int(time.perf_counter() - start)}s ==="
-        )
-
-
-def create_dataset_file_if_missing(
-    file: h5py.File,
-    wavelengths_um: List[float],
-    config: DatasetConfiguration,
-    materials_to_indices: Dict[str, int],
-) -> None:
-    if file.attrs.get("initialized", False):
-        return
-    file.attrs["wavelengths_um"] = wavelengths_um
-    file.attrs["materials_to_indices"] = json.dumps(materials_to_indices)
-    file.attrs["indices_to_materials"] = json.dumps(
-        {v: k for k, v in materials_to_indices.items()}
-    )
-    file.attrs["dataset_type_to_index"] = json.dumps(
-        {it.name: it.value for it in DatasetType}
-    )
-    file.attrs["max_layers"] = config.num_layers_hi
-    file.attrs["num_rows"] = 0
-    for dataset_type in DatasetType:
-        file.create_group(dataset_type.name)
-        file[dataset_type.name].attrs["num_rows"] = 0
-
-    num_rows = config.num_training_structures + config.num_validation_structures
-    print(f"Rows to generate: {num_rows}")
-    file.attrs["initialized"] = True
-
-
-def write_data(
-    file: h5py.File,
-    num_layers: int,
-    chunk_idx: int,
-    num_wavelengths: int,
-    dataset_type: DatasetType,
-    structures_materials: NDArray[int],
-    structures_thicknesses: NDArray[float],
-    RTA: NDArray[float],
-) -> None:
-    assert (
-        structures_thicknesses.shape[0] == structures_materials.shape[0] == RTA.shape[0]
-    ), (
-        f"# structures_thicknesses rows: {structures_thicknesses.shape[0]}, "
-        f"# structures_refractive_indices rows: {structures_materials.shape[0]}, "
-        f"# RTA rows: {RTA.shape[0]}"
-    )
-    num_rows, num_cols = structures_materials.shape
-    num_materials = num_cols - 2
-
-    num_materials_group_key = f"num_layers={num_materials}"
-    if num_materials_group_key not in file[dataset_type.name]:
-        num_materials_group = file[dataset_type.name].create_group(
-            num_materials_group_key
-        )
-    else:
-        num_materials_group = file[dataset_type.name][num_materials_group_key]
-    chunk_group = num_materials_group.create_group(f"chunk_idx={chunk_idx}")
-
-    chunk_group.create_dataset(
-        "structures_materials",
-        (num_rows, num_cols),
-        dtype="int32",
-        maxshape=(num_rows, num_cols),
-    )
-    chunk_group.create_dataset(
-        "structures_thicknesses",
-        (num_rows, num_cols),
-        dtype="float32",
-        maxshape=(num_rows, num_cols),
-    )
-    chunk_group.create_dataset(
-        "num_layers",
-        (num_rows,),
-        dtype="int32",
-        maxshape=(num_rows,),
-    )
-    chunk_group.create_dataset(
-        "RTA",
-        (num_rows, num_wavelengths, 3),
-        dtype="float32",
-        maxshape=(num_rows, num_wavelengths, 3),
-    )
-    chunk_group.create_dataset(
-        "dataset_type",
-        (num_rows,),
-        dtype="int8",
-        maxshape=(num_rows,),
-    )
-
-    chunk_group["structures_materials"][:] = structures_materials
-    chunk_group["structures_thicknesses"][:] = structures_thicknesses
-    chunk_group["num_layers"][:] = num_layers
-    chunk_group["RTA"][:] = RTA
-    chunk_group["dataset_type"][:] = dataset_type.value
-
-    chunk_group.attrs["num_rows"] = num_rows
-    file[dataset_type.name].attrs["num_rows"] += num_rows
-    file.attrs["num_rows"] += num_rows
+            print(
+                f"{layer} layers: accepted {accepted[layer]}/{len(labels[layer])} after {attempted[layer]} attempts"
+            )
+        active_layers = [
+            layer for layer in active_layers if accepted[layer] < len(labels[layer])
+        ]
 
 
 def main() -> None:
@@ -363,12 +291,8 @@ def main() -> None:
         help="Path to a dataset configuration JSON file.",
     )
     with open(parser.parse_args().config_path) as f:
-        dataset_config = DatasetConfiguration(**json.load(f))
+        dataset_config = DatasetConfiguration.from_dict(json.load(f))
     dataset_path = prepare_output_dataset_path(dataset_config.output_dir)
-
-    if dataset_config.random_seed is not None:
-        print(f"Seeding np.random with {dataset_config.random_seed}")
-        np.random.seed(dataset_config.random_seed)
 
     wavelengths_um = np.linspace(
         dataset_config.wavelength_um_lo,
@@ -415,17 +339,14 @@ def main() -> None:
             available_materials_configurations_by_alias.keys()
         )
     }
-    with atomic_output_path(dataset_path, overwrite=False) as temporary_path:
-        for split in (DatasetType.TRAIN, DatasetType.VALIDATION):
-            generate_dataset(
-                split,
-                dataset_config,
-                available_materials_configurations_by_alias,
-                materials_to_indices,
-                available_materials_aliases,
-                wavelengths_um,
-                dataset_path=temporary_path,
-            )
+    generate_dataset(
+        dataset_config,
+        available_materials_configurations_by_alias,
+        materials_to_indices,
+        available_materials_aliases,
+        wavelengths_um,
+        dataset_path=dataset_path,
+    )
 
 
 if __name__ == "__main__":

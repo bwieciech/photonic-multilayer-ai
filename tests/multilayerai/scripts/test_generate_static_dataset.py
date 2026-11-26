@@ -7,7 +7,7 @@ import unittest
 from contextlib import chdir
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 from unittest import mock
 
 import h5py
@@ -41,50 +41,54 @@ def _fake_unpolarized_rt_vec(
     return {"R": r, "T": t}
 
 
-def constant_spectra_for_batches(*sizes: int) -> List[Dict[str, NDArray[np.float32]]]:
-    return [
-        {
-            "R": np.full((size, 2, 1), 0.2, dtype=np.float32),
-            "T": np.full((size, 2, 1), 0.3, dtype=np.float32),
-        }
-        for size in sizes
-    ]
-
-
-class FakeFaissIndex:
-    def __init__(
-        self,
-        dim: int,
-        *,
-        initial_ntotal: int = 0,
-        search_scores: Optional[List[NDArray[np.float32]]] = None,
-    ) -> None:
-        self.d = int(dim)
-        self.ntotal = int(initial_ntotal)
-        self._search_scores = list(search_scores) if search_scores is not None else []
-        self._search_call_count = 0
-
-    def add(self, queries: NDArray[np.float32]) -> None:
-        self.ntotal += int(queries.shape[0])
-
-    def search(
-        self, queries: NDArray[np.float32], k: int
-    ) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
-        num_rows = int(queries.shape[0])
-        if self._search_call_count < len(self._search_scores):
-            scores = self._search_scores[self._search_call_count]
-        else:
-            scores = np.zeros((num_rows, k), dtype=np.float32)
-        self._search_call_count += 1
-        if scores.shape != (num_rows, k):
-            scores = np.broadcast_to(scores, (num_rows, k)).astype(
-                np.float32, copy=False
-            )
-        indices = np.zeros((num_rows, k), dtype=np.int64)
-        return scores, indices
-
-
 class TestGenerateStaticDataset(unittest.TestCase):
+    def test_direct_generation_at_an_explicit_path_preserves_existing_data(
+        self,
+    ) -> None:
+        # given
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "held-out.hdf5"
+        path.write_bytes(b"previous generation")
+        config = DatasetConfiguration(
+            ".", ".", num_training_structures=0, num_validation_structures=0
+        )
+        # when / then
+        with self.assertRaises(FileExistsError):
+            generate_static_dataset.generate_dataset(
+                config, {}, {}, [], [3.0], dataset_path=str(path)
+            )
+        self.assertEqual(path.read_bytes(), b"previous generation")
+
+    def test_disabled_filter_fills_the_last_partial_batch_without_retries(self) -> None:
+        # given
+        quotas = {DatasetType.TRAIN: {1: 3}}
+        sizes = [2, 1]
+
+        def simulate(layer, size):
+            self.assertEqual(layer, 1)
+            self.assertEqual(size, sizes.pop(0))
+            return (
+                np.full((size, 3), 1),
+                np.full((size, 3), 0.2),
+                np.full((size, 2, 3), 1 / 3),
+            )
+
+        with h5py.File("quota.hdf5", "w", driver="core", backing_store=False) as file:
+            file.attrs["num_rows"] = 0
+            file.create_group("TRAIN").attrs["num_rows"] = 0
+            writer = generate_static_dataset.StaticSplitWriter(file, quotas, 2)
+            # when
+            generate_static_dataset.fill_split_quotas(
+                writer,
+                {1: np.zeros(3, dtype=np.int8)},
+                None,
+                np.random.default_rng(1),
+                simulate,
+            )
+            # then
+            self.assertEqual(file.attrs["num_rows"], 3)
+            self.assertEqual(sizes, [])
 
     def test_stalled_similarity_filter_fails_without_publishing_a_partial_dataset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -102,7 +106,6 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 num_materials_hi=1,
                 wavelength_points=3,
                 closest_neighbor_threshold=0.99,
-                max_num_neighbors_above_threshold=0,
             )
             path = root / "config.json"
             path.write_text(json.dumps(asdict(config)))
@@ -124,14 +127,13 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 generate_static_dataset.main()
             self.assertEqual(
                 str(error.exception),
-                "No spectra accepted in 3 consecutive batches for TRAIN, 1 layers. "
-                "Increase closest_neighbor_threshold or max_num_neighbors_above_threshold, or disable the "
-                "similarity filter by setting closest_neighbor_threshold to null.",
+                "No spectra accepted in 3 consecutive batches for 1 layers. "
+                "Requested 2, accepted 1, attempted 4. closest_neighbor_threshold=0.99.",
             )
             self.assertEqual(simulate.call_count, 4)
             self.assertFalse((root / "out" / "dataset.hdf5").exists())
 
-    def test_single_material_generation_can_retry_after_second_split_failure(self):
+    def test_single_material_generation_can_retry_after_later_batch_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "X_mock.csv").write_text("wl,n\n1,1.5\n20,1.5\n")
@@ -143,6 +145,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 num_layers_lo=1,
                 num_layers_hi=1,
                 wavelength_points=3,
+                max_chunk_size=16,
                 num_training_structures=16,
                 num_validation_structures=1,
                 closest_neighbor_threshold=None,
@@ -154,7 +157,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
 
             def simulate(n, d, angle, wavelengths, device):
                 if len(n) == 1:
-                    raise ValueError("validation simulation failed")
+                    raise ValueError("second batch simulation failed")
                 return _fake_unpolarized_rt_vec(n, d, angle, wavelengths, device)
 
             with mock.patch(
@@ -164,7 +167,9 @@ class TestGenerateStaticDataset(unittest.TestCase):
                     mock.patch.object(
                         generate_static_dataset, "unpolarized_RT_vec", simulate
                     ),
-                    self.assertRaisesRegex(ValueError, "validation simulation failed"),
+                    self.assertRaisesRegex(
+                        ValueError, "second batch simulation failed"
+                    ),
                 ):
                     generate_static_dataset.main()
                 self.assertFalse(output.exists())
@@ -242,7 +247,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
         ):
             with mock.patch.object(
                 generate_static_dataset.np.random, "uniform", side_effect=[0.06, 0.25]
-            ):
+            ) as draw:
                 # when
                 materials, n_funcs, thicknesses = (
                     generate_static_dataset.sample_structure(
@@ -258,6 +263,9 @@ class TestGenerateStaticDataset(unittest.TestCase):
             materials, [materials_to_indices["A"], materials_to_indices["B"]]
         )
         self.assertEqual(thicknesses, [0.06, 0.25])
+        self.assertEqual(
+            draw.call_args_list, [mock.call(0.05, 0.1), mock.call(0.2, 0.3)]
+        )
         self.assertEqual(n_funcs[0], configs["A"].refractive_index_function)
         self.assertEqual(n_funcs[1], configs["B"].refractive_index_function)
 
@@ -376,39 +384,19 @@ class TestGenerateStaticDataset(unittest.TestCase):
                     "chunk_idx=1", file[DatasetType.TRAIN.name]["num_layers=2"]
                 )
 
-    def test_generate_dataset_raises_for_unsupported_dataset_type(self) -> None:
+    def test_retired_neighbor_setting_reports_threshold_only_migration(self) -> None:
         # given
-        configs = self._material_configs()
-        materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
-        wavelengths_um = [1.0, 2.0]
+        settings = {
+            "refractive_indices_dir": ".",
+            "output_dir": ".",
+            "max_num_neighbors_above_threshold": 0,
+        }
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = replace(
-                DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=None,
-                num_training_structures=1,
-                num_validation_structures=1,
-                num_layers_lo=2,
-                num_layers_hi=2,
-                num_materials_lo=2,
-                num_materials_hi=2,
-                max_chunk_size=10,
-            )
-
-            # when & then
-            unsupported = object()
-            with self.assertRaises(ValueError) as error:
-                generate_static_dataset.generate_dataset(
-                    dataset_type=unsupported,  # type: ignore[arg-type]
-                    dataset_config=config,
-                    available_materials_configurations_by_alias=configs,
-                    materials_to_indices=materials_to_indices,
-                    available_materials_aliases=list(configs.keys()),
-                    wavelengths_um=wavelengths_um,
-                )
-            self.assertEqual(
-                str(error.exception), f"Dataset type: {unsupported} not supported"
-            )
+        # when / then
+        with self.assertRaisesRegex(
+            ValueError, "Remove max_num_neighbors_above_threshold"
+        ):
+            DatasetConfiguration.from_dict(settings)
 
     def test_generate_dataset_without_neighbor_filter_writes_data(self) -> None:
         # given
@@ -420,6 +408,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             config = replace(
                 DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
                 closest_neighbor_threshold=None,
+                num_validation_structures=0,
                 num_training_structures=1,
                 num_layers_lo=2,
                 num_layers_hi=2,
@@ -447,7 +436,6 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 ):
                     # when
                     generate_static_dataset.generate_dataset(
-                        dataset_type=DatasetType.TRAIN,
                         dataset_config=config,
                         available_materials_configurations_by_alias=configs,
                         materials_to_indices=materials_to_indices,
@@ -476,6 +464,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             config = replace(
                 DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
                 closest_neighbor_threshold=None,
+                num_validation_structures=0,
                 num_training_structures=1,
                 num_layers_lo=3,
                 num_layers_hi=3,
@@ -491,7 +480,6 @@ class TestGenerateStaticDataset(unittest.TestCase):
             ):
                 # when
                 generate_static_dataset.generate_dataset(
-                    dataset_type=DatasetType.TRAIN,
                     dataset_config=config,
                     available_materials_configurations_by_alias=configs,
                     materials_to_indices=materials_to_indices,
@@ -506,224 +494,27 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 finite_layers = written_materials[1:-1]
                 self.assertTrue((finite_layers != materials_to_indices["Air"]).all())
 
-    def test_generate_dataset_with_neighbor_filter_requires_max_neighbors(self) -> None:
+    def test_generator_reports_missing_and_ambiguous_material_inputs(self) -> None:
         # given
-        configs = self._material_configs()
-        materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
-        wavelengths_um = [1.0, 2.0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = DatasetConfiguration(directory, str(root / "out"))
+            path = root / "config.json"
+            path.write_text(json.dumps(asdict(config)))
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = replace(
-                DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=0.9,
-                max_num_neighbors_above_threshold=None,
-                num_training_structures=1,
-                num_layers_lo=2,
-                num_layers_hi=2,
-                num_materials_lo=2,
-                num_materials_hi=2,
-                max_chunk_size=10,
-            )
-
-            # when & then
-            with self.assertRaises(ValueError):
-                generate_static_dataset.generate_dataset(
-                    dataset_type=DatasetType.TRAIN,
-                    dataset_config=config,
-                    available_materials_configurations_by_alias=configs,
-                    materials_to_indices=materials_to_indices,
-                    available_materials_aliases=list(configs.keys()),
-                    wavelengths_um=wavelengths_um,
-                )
-
-    def test_generate_dataset_neighbor_filter_path_hits_add_without_search(
-        self,
-    ) -> None:
-        # given
-        configs = self._material_configs()
-        materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
-        wavelengths_um = [1.0, 2.0]
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = replace(
-                DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=0.5,
-                max_num_neighbors_above_threshold=1,
-                num_training_structures=1,
-                num_layers_lo=2,
-                num_layers_hi=2,
-                num_materials_lo=2,
-                num_materials_hi=2,
-                max_chunk_size=10,
-            )
-
-            with mock.patch.object(
-                generate_static_dataset,
-                "unpolarized_RT_vec",
-                side_effect=constant_spectra_for_batches(1),
-            ):
-                with mock.patch.object(
-                    generate_static_dataset.faiss,
-                    "IndexFlatIP",
-                    side_effect=lambda dim: FakeFaissIndex(dim, initial_ntotal=0),
+            # when / then
+            with mock.patch("sys.argv", ["generate", "--config-path", str(path)]):
+                with self.assertRaisesRegex(
+                    ValueError, "No refractive-index CSV files"
                 ):
-                    with mock.patch.object(
-                        generate_static_dataset,
-                        "sample_structure",
-                        return_value=(
-                            [materials_to_indices["A"], materials_to_indices["B"]],
-                            [
-                                configs["A"].refractive_index_function,
-                                configs["B"].refractive_index_function,
-                            ],
-                            [0.06, 0.25],
-                        ),
-                    ):
-                        # when
-                        generate_static_dataset.generate_dataset(
-                            dataset_type=DatasetType.TRAIN,
-                            dataset_config=config,
-                            available_materials_configurations_by_alias=configs,
-                            materials_to_indices=materials_to_indices,
-                            available_materials_aliases=list(configs.keys()),
-                            wavelengths_um=wavelengths_um,
-                        )
-
-            # then
-            with h5py.File(os.path.join(temp_dir, "dataset.hdf5"), "r") as reader:
-                self.assertGreater(
-                    int(reader[DatasetType.TRAIN.name].attrs["num_rows"]), 0
-                )
-
-    def test_generate_dataset_resamples_chunk_when_every_candidate_is_rejected(
-        self,
-    ) -> None:
-        # given
-        configs = self._material_configs()
-        materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
-        rejecting_scores = np.array([[0.6, 0.7], [0.8, 0.9]], dtype=np.float32)
-        accepting_scores = np.array([[0.1, 0.2], [0.1, 0.2]], dtype=np.float32)
-        fake_index = FakeFaissIndex(
-            6, initial_ntotal=2, search_scores=[rejecting_scores, accepting_scores]
-        )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = replace(
-                DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=0.5,
-                max_num_neighbors_above_threshold=1,
-                num_training_structures=2,
-                num_layers_lo=2,
-                num_layers_hi=2,
-                num_materials_lo=2,
-                num_materials_hi=2,
-                max_chunk_size=10,
-            )
-
-            with (
-                mock.patch.object(
-                    generate_static_dataset,
-                    "unpolarized_RT_vec",
-                    side_effect=constant_spectra_for_batches(2, 2),
-                ),
-                mock.patch.object(
-                    generate_static_dataset.faiss,
-                    "IndexFlatIP",
-                    return_value=fake_index,
-                ),
-                mock.patch.object(
-                    generate_static_dataset,
-                    "sample_structure",
-                    return_value=(
-                        [materials_to_indices["A"], materials_to_indices["B"]],
-                        [
-                            configs["A"].refractive_index_function,
-                            configs["B"].refractive_index_function,
-                        ],
-                        [0.06, 0.25],
-                    ),
-                ),
-            ):
-                # when
-                generate_static_dataset.generate_dataset(
-                    dataset_type=DatasetType.TRAIN,
-                    dataset_config=config,
-                    available_materials_configurations_by_alias=configs,
-                    materials_to_indices=materials_to_indices,
-                    available_materials_aliases=list(configs.keys()),
-                    wavelengths_um=[1.0, 2.0],
-                )
-
-            # then
-            self.assertEqual(fake_index.ntotal, 4)
-            with h5py.File(os.path.join(temp_dir, "dataset.hdf5"), "r") as reader:
-                self.assertEqual(
-                    int(reader[DatasetType.TRAIN.name].attrs["num_rows"]), 2
-                )
-
-    def test_generate_dataset_neighbor_filter_path_hits_search(self) -> None:
-        # given
-        configs = self._material_configs()
-        materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
-        wavelengths_um = [1.0, 2.0]
-
-        scores_first = np.array([[0.6, 0.4], [0.6, 0.7]], dtype=np.float32)
-        scores_second = np.array([[0.4, 0.3]], dtype=np.float32)
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = replace(
-                DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=0.5,
-                max_num_neighbors_above_threshold=1,
-                num_training_structures=2,
-                num_layers_lo=2,
-                num_layers_hi=2,
-                num_materials_lo=2,
-                num_materials_hi=2,
-                max_chunk_size=10,
-            )
-
-            with mock.patch.object(
-                generate_static_dataset,
-                "unpolarized_RT_vec",
-                side_effect=constant_spectra_for_batches(2, 1),
-            ):
-                with mock.patch.object(
-                    generate_static_dataset.faiss,
-                    "IndexFlatIP",
-                    side_effect=lambda dim: FakeFaissIndex(
-                        dim,
-                        initial_ntotal=2,
-                        search_scores=[scores_first, scores_second],
-                    ),
+                    generate_static_dataset.main()
+                for source in ("X_one.csv", "X_two.csv"):
+                    (root / source).write_text("wl,n\n1,1.5\n20,1.5\n")
+                with self.assertRaisesRegex(
+                    ValueError, "Multiple refractive-index tables"
                 ):
-                    with mock.patch.object(
-                        generate_static_dataset,
-                        "sample_structure",
-                        return_value=(
-                            [materials_to_indices["A"], materials_to_indices["B"]],
-                            [
-                                configs["A"].refractive_index_function,
-                                configs["B"].refractive_index_function,
-                            ],
-                            [0.06, 0.25],
-                        ),
-                    ):
-                        # when
-                        generate_static_dataset.generate_dataset(
-                            dataset_type=DatasetType.TRAIN,
-                            dataset_config=config,
-                            available_materials_configurations_by_alias=configs,
-                            materials_to_indices=materials_to_indices,
-                            available_materials_aliases=list(configs.keys()),
-                            wavelengths_um=wavelengths_um,
-                        )
-
-            # then
-            with h5py.File(os.path.join(temp_dir, "dataset.hdf5"), "r") as reader:
-                self.assertEqual(
-                    int(reader[DatasetType.TRAIN.name].attrs["num_rows"]), 2
-                )
+                    generate_static_dataset.main()
+                self.assertFalse((root / "out" / "dataset.hdf5").exists())
 
     def test_main_module_executes_with_patched_configuration(self) -> None:
         # given

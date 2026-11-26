@@ -6,11 +6,9 @@ from collections import defaultdict
 from dataclasses import asdict, replace
 from typing import Any, Optional, List, Dict, Union
 
-import numpy as np
 import torch
 import tqdm
 from numpy.typing import NDArray
-from torch import Tensor
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 
@@ -18,6 +16,13 @@ from multilayerai.configuration.transformer_rta_predictor_training_configuration
     TransformerRTAPredictorTrainingConfiguration,
 )
 from multilayerai.dataset import RTADataset, DatasetType
+from multilayerai.evaluation.predictor_evaluation import (
+    BEST_CHECKPOINT_FILENAME,
+    evaluate_predictor_mse,
+    evaluate_selected_predictor,
+    mse_loss,
+)
+from multilayerai.training.predictor_selection import PredictorSelection
 from multilayerai.model.transformer.transformer_rta_predictor import (
     DEFAULT_MAX_SEQ_LEN,
     TransformerRTAPredictor,
@@ -31,13 +36,6 @@ from multilayerai.utils.atomic import atomic_output_path
 
 CHECKPOINT_FILENAME = "checkpoint.pth"
 METRICS_FILENAME = "metrics.json"
-
-
-def mse_loss(y_pred: Tensor, y_true: Tensor, n_instances: Optional[int]) -> Tensor:
-    if n_instances is None:
-        return torch.mean((y_true - y_pred) ** 2)
-    y_pred = y_pred.permute(1, 0, 2, 3)
-    return torch.mean((y_true - y_pred) ** 2, dim=(1, 2, 3))
 
 
 def train_model(
@@ -56,6 +54,7 @@ def train_model(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     configuration: Optional[TransformerRTAPredictorTrainingConfiguration] = None,
     early_stopping_state: Optional[dict] = None,
+    selected_checkpoint: Optional[dict] = None,
 ) -> None:
     model = model.to(device)
     training_loader = DataLoader(
@@ -78,18 +77,24 @@ def train_model(
     )
 
     dataset_metadata = build_dataset_metadata(train_dataset)
-    best_val_loss = np.full(
-        () if model.n_instances is None else model.n_instances, np.inf
+    dataset_id = train_dataset.dataset_id
+    if val_dataset.dataset_id != dataset_id:
+        raise ValueError(
+            "The VALIDATION dataset identity differs from the training dataset."
+        )
+    selection = PredictorSelection.restore(
+        model, early_stopping_state, selected_checkpoint, completed_epoch
     )
-    no_improvement_epochs = 0
-    if early_stopping_state is not None:
-        best_val_loss = np.asarray(early_stopping_state["best_validation_loss"])
-        no_improvement_epochs = early_stopping_state["stale_epochs"]
-        if no_improvement_epochs > early_stopping_epochs_threshold:
-            raise ValueError(
-                "Checkpoint already reached the configured early-stopping threshold."
-            )
-    for epoch in range(completed_epoch + 1, num_epochs + 1):
+    no_improvement_epochs = (
+        0 if early_stopping_state is None else early_stopping_state["stale_epochs"]
+    )
+    final_epoch = (
+        completed_epoch
+        if no_improvement_epochs > early_stopping_epochs_threshold
+        else num_epochs
+    )
+    epoch = completed_epoch
+    for epoch in range(completed_epoch + 1, final_epoch + 1):
         model.train()
         for batch_index, (materials, thicknesses, num_layers, rta) in enumerate(
             tqdm.tqdm(training_loader, desc=f"Epoch {epoch}/{num_epochs} - Training...")
@@ -179,33 +184,91 @@ def train_model(
         print(f"Validation loss(es): {val_loss}")
         print("=" * len(header))
 
-        if np.any(val_loss < best_val_loss):
-            best_val_loss = np.minimum(best_val_loss, val_loss)
+        if selection.update(model, val_loss, epoch):
             no_improvement_epochs = 0
         else:
             no_improvement_epochs += 1
-
-        payload = {
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "epoch": epoch,
-            "dataset_metadata": dataset_metadata,
-            "early_stopping": {
-                "best_validation_loss": best_val_loss.tolist(),
-                "stale_epochs": no_improvement_epochs,
-            },
-            "torch_rng_state": torch.get_rng_state(),
-        }
-        if configuration is not None:
-            payload["configuration"] = asdict(configuration)
-        # Publish metrics first. On resume, ignore any entries beyond the
-        # last published checkpoint if an interruption separated the writes.
-        save_metrics(output_path, training_losses, validation_losses)
-        with atomic_output_path(os.path.join(output_path, CHECKPOINT_FILENAME)) as path:
-            torch.save(payload, path)
+        save_predictor_progress(
+            output_path,
+            model,
+            optimizer,
+            epoch,
+            selection,
+            no_improvement_epochs,
+            dataset_metadata,
+            dataset_id,
+            configuration,
+            training_losses,
+            validation_losses,
+        )
         if no_improvement_epochs > early_stopping_epochs_threshold:
             print(f"No validation loss improvement for {no_improvement_epochs} epochs.")
             break
+
+    if completed_epoch and epoch == completed_epoch:
+        save_predictor_progress(
+            output_path,
+            model,
+            optimizer,
+            epoch,
+            selection,
+            no_improvement_epochs,
+            dataset_metadata,
+            dataset_id,
+            configuration,
+            training_losses,
+            validation_losses,
+        )
+    if selection.complete:
+        selected_payload = {
+            **selection.checkpoint(),
+            "dataset_id": dataset_id,
+            "dataset_metadata": dataset_metadata,
+        }
+        if configuration is not None:
+            selected_payload["configuration"] = asdict(configuration)
+        with atomic_output_path(
+            os.path.join(output_path, BEST_CHECKPOINT_FILENAME)
+        ) as path:
+            torch.save(selected_payload, path)
+    if configuration is not None:
+        evaluate_selected_predictor(
+            model, selection, configuration, dataset_id, output_path, device
+        )
+
+
+def save_predictor_progress(
+    output_path: str,
+    model: TransformerRTAPredictor,
+    optimizer: Optimizer,
+    epoch: int,
+    selection: PredictorSelection,
+    stale_epochs: int,
+    dataset_metadata: dict,
+    dataset_id: str,
+    configuration: TransformerRTAPredictorTrainingConfiguration | None,
+    training_losses: dict,
+    validation_losses: dict,
+) -> None:
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "epoch": epoch,
+        "dataset_id": dataset_id,
+        "dataset_metadata": dataset_metadata,
+        "early_stopping": {
+            "best_validation_loss": selection.validation_losses.tolist(),
+            "stale_epochs": stale_epochs,
+        },
+        "validation_selection": selection.checkpoint(),
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if configuration is not None:
+        payload["configuration"] = asdict(configuration)
+    # The resume checkpoint atomically commits both latest and selected weights.
+    save_metrics(output_path, training_losses, validation_losses)
+    with atomic_output_path(os.path.join(output_path, CHECKPOINT_FILENAME)) as path:
+        torch.save(payload, path)
 
 
 def validate(
@@ -217,26 +280,13 @@ def validate(
     dataset_tag: str,
     device: str,
 ) -> Union[float, NDArray[float]]:
-    total_loss = 0.0 if model.n_instances is None else np.zeros(model.n_instances)
-    with torch.no_grad():
-        for materials, thicknesses, num_layers, rta in tqdm.tqdm(
-            loader,
-            desc=f"Epoch {epoch}/{num_epochs} - Evaluation - {dataset_tag} Dataset",
-        ):
-            materials, thicknesses, rta = (
-                materials.to(device),
-                thicknesses.to(device),
-                rta.to(device),
-            )
-            rta_pred = model(materials, thicknesses)
-            loss = mse_loss(rta_pred, rta, model.n_instances)
-            if model.n_instances is None:
-                losses_history[epoch].append(loss.cpu().item())
-                total_loss += loss.item() * materials.size(0)
-            else:
-                losses_history[epoch].append(loss.cpu().tolist())
-                total_loss += loss.cpu().numpy() * materials.size(0)
-    return total_loss / len(loader.dataset)
+    return evaluate_predictor_mse(
+        loader,
+        model,
+        device,
+        f"Epoch {epoch}/{num_epochs} - Evaluation - {dataset_tag} Dataset",
+        losses_history[epoch],
+    )
 
 
 def save_metrics(
@@ -320,17 +370,35 @@ def main() -> None:
         settings = json.load(f)
     model_training_config = TransformerRTAPredictorTrainingConfiguration(**settings)
 
-    train_dataset = RTADataset(
-        model_training_config.dataset_path,
-        model_training_config.cache_data,
-        DatasetType.TRAIN,
-    )
-    val_dataset = RTADataset(
-        model_training_config.dataset_path,
-        model_training_config.cache_data,
-        DatasetType.VALIDATION,
-    )
+    with (
+        RTADataset(
+            model_training_config.dataset_path,
+            cache_data=model_training_config.cache_data,
+            dataset_type=DatasetType.TRAIN,
+        ) as train_dataset,
+        RTADataset(
+            model_training_config.dataset_path,
+            cache_data=model_training_config.cache_data,
+            dataset_type=DatasetType.VALIDATION,
+        ) as val_dataset,
+    ):
+        train_configured_predictor(
+            model_training_config,
+            train_dataset,
+            val_dataset,
+            trust_legacy_checkpoint=args.trust_legacy_checkpoint,
+            inherit_activation="activation" not in settings,
+        )
 
+
+def train_configured_predictor(
+    model_training_config: TransformerRTAPredictorTrainingConfiguration,
+    train_dataset: RTADataset,
+    val_dataset: RTADataset,
+    *,
+    trust_legacy_checkpoint: bool,
+    inherit_activation: bool,
+) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     # Sequences include the start, incident medium, substrate and end tokens.
     required_positions = train_dataset.max_layers + 4
@@ -341,7 +409,7 @@ def main() -> None:
         checkpoint = torch.load(
             os.path.join(resume_dir, CHECKPOINT_FILENAME),
             map_location=device,
-            weights_only=not args.trust_legacy_checkpoint,
+            weights_only=not trust_legacy_checkpoint,
         )
         if "model_state_dict" in checkpoint:
             model_state = checkpoint["model_state_dict"]
@@ -358,8 +426,12 @@ def main() -> None:
             resume_dir,
             model_training_config,
             train_dataset,
-            inherit_activation="activation" not in settings,
+            inherit_activation=inherit_activation,
         )
+        if checkpoint.get("dataset_id") not in (None, train_dataset.dataset_id):
+            raise ValueError(
+                "Cannot resume forward training with a different dataset identity."
+            )
 
     model = TransformerRTAPredictor(
         num_tokens=train_dataset.num_tokens,
@@ -439,6 +511,9 @@ def main() -> None:
         configuration=model_training_config,
         early_stopping_state=(
             checkpoint.get("early_stopping") if checkpoint is not None else None
+        ),
+        selected_checkpoint=(
+            checkpoint.get("validation_selection") if checkpoint is not None else None
         ),
     )
 

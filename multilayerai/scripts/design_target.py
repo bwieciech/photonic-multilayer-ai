@@ -137,7 +137,10 @@ def design_target(
     config = load_run_configuration(str(run_dir), checkpoint_filename)
     checkpoint_path = run_dir / checkpoint_filename
     with RTADataset(
-        str(dataset_path), False, DatasetType.TRAIN, mode=RTADatasetMode.TARGETS
+        str(dataset_path),
+        cache_data=False,
+        dataset_type=DatasetType.TRAIN,
+        mode=RTADatasetMode.TARGETS,
     ) as dataset:
         target = read_target_csv(target_csv, dataset.wavelengths_um)
         target_dataset = SingleTargetDataset(dataset, target, number_of_rows=1)

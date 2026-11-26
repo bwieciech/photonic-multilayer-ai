@@ -18,6 +18,8 @@ from multilayerai.configuration.transformer_inverse_designer_training_configurat
     TransformerInverseDesignerTrainingConfiguration,
 )
 from multilayerai.dataset import DatasetType, RTADataset, RTADatasetMode
+from multilayerai.evaluation.spectrum_overlap import inherited_datasets
+from multilayerai.evaluation.inverse_test import evaluate_selected_checkpoint
 from multilayerai.model.transformer.transformer_inverse_designer import (
     TransformerInverseDesigner,
 )
@@ -45,7 +47,10 @@ from multilayerai.training.wrappers.sft_inverse_designer_training_wrapper import
     SFTInverseDesignerTrainingWrapper,
 )
 from multilayerai.utils.atomic import atomic_output_path
-from multilayerai.utils.checkpoint_loading import load_checkpoint_file
+from multilayerai.utils.checkpoint_loading import (
+    load_checkpoint_file,
+    normalize_state_dict_keys as _normalize_state_dict_keys,
+)
 from multilayerai.utils.logging import create_logger
 from multilayerai.utils.refractiveindex_info import RefractiveIndexInfoCsvParser
 
@@ -76,7 +81,9 @@ def load_configuration(
     config_path: str,
 ) -> TransformerInverseDesignerTrainingConfiguration:
     with open(config_path, "r") as file:
-        config = TransformerInverseDesignerTrainingConfiguration.from_dict(json.load(file))
+        config = TransformerInverseDesignerTrainingConfiguration.from_dict(
+            json.load(file)
+        )
     config.validate()
     return config
 
@@ -86,34 +93,6 @@ def load_checkpoint(checkpoint_dir: str, device: torch.device) -> Mapping[str, A
     if not os.path.isfile(checkpoint_path):
         raise ValueError(f"Missing {CHECKPOINT_FILENAME} in {checkpoint_dir}")
     return load_checkpoint_file(checkpoint_path, map_location=device)
-
-
-def _normalize_state_dict_keys(state_dict: Mapping[str, Any]) -> Dict[str, Any]:
-    items = [(str(key), value) for key, value in state_dict.items()]
-    keys = [key for key, _ in items]
-    all_module = len(keys) > 0 and all(key.startswith("module.") for key in keys)
-
-    if not all_module:
-        key_set = set(keys)
-        for key in keys:
-            if key.startswith("module."):
-                stripped_key = key[len("module.") :]
-                if stripped_key in key_set:
-                    raise ValueError(
-                        "Invalid checkpoint state_dict: mixed 'module.' prefix "
-                        f"collision: found both '{key}' and '{stripped_key}'."
-                    )
-
-    normalized: Dict[str, Any] = {}
-    for key, value in items:
-        normalized_key = key[len("module.") :] if all_module else key
-        if normalized_key in normalized:
-            raise ValueError(
-                "Invalid checkpoint state_dict: key collision while normalizing: "
-                f"{normalized_key}"
-            )
-        normalized[normalized_key] = value
-    return normalized
 
 
 def _float_isclose(a: float, b: float) -> bool:
@@ -369,6 +348,7 @@ def build_wrapper(
             reward_l1_weight=config.reward_l1_weight,
             reward_shape_weight=config.reward_shape_weight,
             reward_band_weight=config.reward_band_weight,
+            max_eval_batches=config.max_eval_batches,
             tmm_backend=config.tmm_backend,
         )
     raise NotImplementedError(
@@ -440,6 +420,7 @@ def copy_resumed_best_checkpoint(
     resume_checkpoint_dir: str,
     run_dir: str,
     best_validation_reward: float,
+    last_validated_epoch: int,
     logger: logging.Logger,
 ) -> None:
     # The resumed run keeps the source run's best reward, so its best checkpoint
@@ -455,8 +436,26 @@ def copy_resumed_best_checkpoint(
         )
         return
     destination = os.path.join(run_dir, BEST_CHECKPOINT_FILENAME)
-    with atomic_output_path(destination) as temporary:
-        shutil.copy2(source_path, temporary)
+    with open(source_path, "rb") as source:
+        best = load_checkpoint_file(source, map_location="cpu")
+        epoch = best.get("epoch")
+        if (
+            type(epoch) is not int
+            or not 0 <= epoch <= last_validated_epoch
+            or best.get("best_validation_reward") != best_validation_reward
+        ):
+            logger.warning(
+                "Skipping %s because it does not match the committed validation selection.",
+                source_path,
+            )
+            return
+        del best
+        source.seek(0)
+        with (
+            atomic_output_path(destination) as temporary,
+            open(temporary, "wb") as output,
+        ):
+            shutil.copyfileobj(source, output)
 
 
 def resolve_resumed_best_validation_reward(
@@ -484,7 +483,8 @@ def resolve_resumed_best_validation_reward(
     )
     if legacy_shaped_dpo_metric or legacy_sft_batch_mean:
         return None
-    return float(best_validation_reward)
+    reward = float(best_validation_reward)
+    return reward if math.isfinite(reward) else None
 
 
 def apply_resume_overrides(
@@ -497,6 +497,7 @@ def apply_resume_overrides(
 
     overrides = {
         "num_epochs": int(runtime_config.num_epochs),
+        "evaluate_test_on_finish": runtime_config.evaluate_test_on_finish,
         "checkpoint_interval_epochs": float(runtime_config.checkpoint_interval_epochs),
         "resume_checkpoint_dir": runtime_config.resume_checkpoint_dir,
         "load_checkpoint_dir": None,
@@ -509,6 +510,7 @@ def apply_resume_overrides(
     effective_config = replace(
         checkpoint_config,
         num_epochs=overrides["num_epochs"],
+        evaluate_test_on_finish=overrides["evaluate_test_on_finish"],
         checkpoint_interval_epochs=overrides["checkpoint_interval_epochs"],
         resume_checkpoint_dir=overrides["resume_checkpoint_dir"],
         load_checkpoint_dir=overrides["load_checkpoint_dir"],
@@ -606,6 +608,7 @@ def apply_load_checkpoint_overrides(
         "reward_shape_weight": float(runtime_config.reward_shape_weight),
         "reward_band_weight": float(runtime_config.reward_band_weight),
         "max_eval_batches": runtime_config.max_eval_batches,
+        "evaluate_test_on_finish": runtime_config.evaluate_test_on_finish,
         "tmm_backend": runtime_config.tmm_backend,
         "load_checkpoint_dir": runtime_config.load_checkpoint_dir,
         "resume_checkpoint_dir": None,
@@ -647,6 +650,7 @@ def apply_load_checkpoint_overrides(
         reward_shape_weight=overrides["reward_shape_weight"],
         reward_band_weight=overrides["reward_band_weight"],
         max_eval_batches=overrides["max_eval_batches"],
+        evaluate_test_on_finish=overrides["evaluate_test_on_finish"],
         tmm_backend=overrides["tmm_backend"],
         load_checkpoint_dir=overrides["load_checkpoint_dir"],
         resume_checkpoint_dir=overrides["resume_checkpoint_dir"],
@@ -928,18 +932,27 @@ def train_model(
     dataset_mode = dataset_mode_by_training_method[config.training_method]
     train_dataset = RTADataset(
         str(config.dataset_path),
-        config.cache_data,
-        DatasetType.TRAIN,
+        cache_data=config.cache_data,
+        dataset_type=DatasetType.TRAIN,
         mode=dataset_mode,
     )
     validation_dataset = RTADataset(
         str(config.dataset_path),
-        config.cache_data,
-        DatasetType.VALIDATION,
+        cache_data=config.cache_data,
+        dataset_type=DatasetType.VALIDATION,
         mode=dataset_mode,
     )
 
     dataset_metadata = build_dataset_metadata(train_dataset)
+    dataset_path = os.path.realpath(str(config.dataset_path))
+    dataset_id = train_dataset.dataset_id
+    if validation_dataset.dataset_id != dataset_id:
+        train_dataset.close()
+        validation_dataset.close()
+        raise ValueError(
+            "The VALIDATION dataset identity differs from the training dataset."
+        )
+    dataset_metadata.update(dataset_path=dataset_path, dataset_id=dataset_id)
     if checkpoint is not None:
         source_path = str(checkpoint_config.dataset_path)
         if "dataset_metadata" in checkpoint or os.path.isfile(source_path):
@@ -947,10 +960,20 @@ def train_model(
                 checkpoint, source_path
             )
             validate_dataset_metadata(dataset_metadata, expected_metadata)
+            if (
+                is_resuming
+                and expected_metadata.get("dataset_id", dataset_id) != dataset_id
+            ):
+                raise ValueError(
+                    "The resume dataset identity differs from the checkpoint."
+                )
         else:
             logger.warning(
                 "The source dataset is unavailable for this legacy checkpoint. Verify the material indices and wavelength grid before comparing runs."
             )
+        dataset_metadata["upstream_datasets"] = inherited_datasets(
+            checkpoint, source_path, dataset_path, dataset_id
+        )
     if dataset_mode == RTADatasetMode.FULL:
         required_steps = int(train_dataset.max_layers) + 3
         if config.max_seq_len < required_steps:
@@ -1088,21 +1111,57 @@ def train_model(
                     )
                 expected_steps_per_epoch = checkpoint_steps_per_epoch
 
+    finalize_resumed_test = (
+        starting_epoch == config.num_epochs
+        and is_resuming
+        and config.evaluate_test_on_finish
+        and DatasetType.TEST in RTADataset.available_splits(dataset_path)
+    )
+    if (
+        is_resuming
+        and best_validation_reward is not None
+        and (starting_epoch < config.num_epochs or finalize_resumed_test)
+    ):
+        copy_resumed_best_checkpoint(
+            resume_checkpoint_dir=str(runtime_config.resume_checkpoint_dir),
+            run_dir=run_dir,
+            best_validation_reward=best_validation_reward,
+            last_validated_epoch=starting_epoch - 1,
+            logger=logger,
+        )
+
     if starting_epoch >= config.num_epochs:
+        train_dataset.close()
+        validation_dataset.close()
         logger.warning(
             "No epochs to run: starting_epoch=%d is >= num_epochs=%d.",
             starting_epoch,
             config.num_epochs,
         )
+        if finalize_resumed_test:
+            source_dir = str(runtime_config.resume_checkpoint_dir)
+            for filename in (
+                CHECKPOINT_FILENAME,
+                METRICS_FILENAME,
+            ):
+                source = os.path.join(source_dir, filename)
+                if os.path.isfile(source):
+                    with atomic_output_path(
+                        os.path.join(run_dir, filename)
+                    ) as temporary:
+                        shutil.copyfile(source, temporary)
+            if best_validation_reward is not None:
+                evaluate_selected_checkpoint(
+                    config,
+                    model,
+                    wrapper,
+                    dataset_mode,
+                    dataset_metadata,
+                    run_dir,
+                    logger,
+                    previous_run=source_dir,
+                )
         return run_dir
-
-    if is_resuming and best_validation_reward is not None:
-        copy_resumed_best_checkpoint(
-            resume_checkpoint_dir=str(runtime_config.resume_checkpoint_dir),
-            run_dir=run_dir,
-            best_validation_reward=best_validation_reward,
-            logger=logger,
-        )
 
     for epoch_index in range(starting_epoch, config.num_epochs):
         logger.info("Epoch %s/%s", epoch_index + 1, config.num_epochs)
@@ -1183,8 +1242,13 @@ def train_model(
         )
         evaluation_reward = evaluation_output.validation_reward
         best_checkpoint_path = os.path.join(run_dir, BEST_CHECKPOINT_FILENAME)
-        improved = evaluation_reward is not None and (
-            best_validation_reward is None or evaluation_reward > best_validation_reward
+        improved = (
+            evaluation_reward is not None
+            and math.isfinite(evaluation_reward)
+            and (
+                best_validation_reward is None
+                or evaluation_reward > best_validation_reward
+            )
         )
         if improved:
             best_validation_reward = float(evaluation_reward)
@@ -1229,6 +1293,18 @@ def train_model(
         )
 
     logger.info("Training finished. Best validation_reward: %s", best_validation_reward)
+    train_dataset.close()
+    validation_dataset.close()
+    evaluate_selected_checkpoint(
+        config,
+        model,
+        wrapper,
+        dataset_mode,
+        dataset_metadata,
+        run_dir,
+        logger,
+        previous_run=str(runtime_config.resume_checkpoint_dir) if is_resuming else None,
+    )
     return run_dir
 
 

@@ -12,6 +12,6 @@
   "num_training_structures": 1048576,
   "num_validation_structures": 262144,
   "closest_neighbor_threshold": 0.995,
-  "max_num_neighbors_above_threshold": 5,
+  "num_test_structures": 262144,
   "random_seed": 123
 }

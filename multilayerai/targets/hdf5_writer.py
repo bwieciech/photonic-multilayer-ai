@@ -1,4 +1,5 @@
 import json
+import uuid
 from typing import Any, Dict
 
 import h5py
@@ -80,6 +81,7 @@ def create_targets_dataset_file(
     )
     file.attrs["max_layers"] = int(max_layers)
     file.attrs["num_rows"] = 0
+    file.attrs["dataset_id"] = uuid.uuid4().hex
     file.attrs["targets_schema_version"] = TARGETS_SCHEMA_VERSION
     file.attrs["generator_config_json"] = json.dumps(generator_config, sort_keys=True)
 
@@ -353,7 +355,9 @@ def _validate_metadata_semantics(
         "Invalid family_id value.",
     )
     _raise_first(
-        ~np.isin(retention_source_dataset_type, np.array([-1, 0, 1], dtype=np.int8)),
+        ~np.isin(
+            retention_source_dataset_type, [-1, *(split.value for split in DatasetType)]
+        ),
         "Invalid retention_source_dataset_type value.",
     )
     _raise_first(
@@ -375,8 +379,10 @@ def _validate_metadata_semantics(
     )
     _raise_first(
         retention_mask
-        & ~np.isin(retention_source_dataset_type, np.array([0, 1], dtype=np.int8)),
-        "Retention rows must set retention_source_dataset_type to 0 or 1.",
+        & ~np.isin(
+            retention_source_dataset_type, [split.value for split in DatasetType]
+        ),
+        "Retention rows must set retention_source_dataset_type to a valid split ID.",
     )
     _raise_first(
         retention_mask & (retention_source_index < 0),

@@ -2,11 +2,14 @@ import os
 import tempfile
 import unittest
 from typing import Dict
+from unittest.mock import patch
 
 import h5py
+import faiss
 import numpy as np
 
 from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
 from multilayerai.targets.retention_sampler import (
     sample_retention_split,
     sample_retention_targets,
@@ -61,6 +64,119 @@ def _create_fixture_dataset(dataset_path: str) -> None:
 
 
 class TestRetentionSamplerStratification(unittest.TestCase):
+    def test_filtered_retention_reads_both_strata_in_bounded_batches(self) -> None:
+        # given
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "retained.hdf5")
+            with h5py.File(path, "w") as writer:
+                writer.attrs["wavelengths_um"] = [3.0, 4.0]
+                _write_split(writer, DatasetType.TEST, {2: 515, 10: 515}, 2)
+            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 1.0)
+            # when
+            with patch.object(similarity, "accept", wraps=similarity.accept) as batches:
+                result = sample_retention_split(
+                    path, DatasetType.TEST, 1028, 17, similarity_filter=similarity
+                )
+            # then
+            self.assertLessEqual(
+                max(len(call.args[0]) for call in batches.call_args_list), 512
+            )
+            self.assertEqual(similarity.index.ntotal, 1028)
+            np.testing.assert_array_equal(
+                result.metadata["retention_source_num_layers"], np.repeat([2, 10], 514)
+            )
+
+    def test_failed_filter_quota_reports_only_actual_source_rows_attempted(
+        self,
+    ) -> None:
+        # given
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "retained.hdf5")
+            with h5py.File(path, "w") as file:
+                file.attrs["wavelengths_um"] = [3.0, 4.0]
+                _write_split(file, DatasetType.TEST, {2: 7}, 2)
+                file["TEST/num_layers=2/chunk_idx=0/RTA"][:] = [1.0, 0.0, 0.0]
+            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.99)
+            accept = similarity.accept
+            inspected = 0
+
+            def accept_in_bounds(rows):
+                nonlocal inspected
+                self.assertGreater(len(rows), 0)
+                inspected += len(rows)
+                self.assertLessEqual(inspected, 7)
+                return accept(rows)
+
+            # when / then
+            with (
+                patch.object(similarity, "accept", side_effect=accept_in_bounds),
+                self.assertRaisesRegex(
+                    ValueError, "TEST, 2 layers: requested 6, accepted 1, attempted 7"
+                ),
+            ):
+                sample_retention_split(
+                    path, DatasetType.TEST, 6, 47, similarity_filter=similarity
+                )
+
+    def test_a_filter_with_misaligned_results_cannot_truncate_retention(self) -> None:
+        # given
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "retained.hdf5")
+            _create_fixture_dataset(path)
+            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(21), 0.99)
+            # when / then
+            with (
+                patch.object(
+                    similarity, "accept", return_value=np.array([True, False])
+                ),
+                self.assertRaisesRegex(ValueError, "zip"),
+            ):
+                sample_retention_split(
+                    path, DatasetType.TRAIN, 1, 47, similarity_filter=similarity
+                )
+
+    def test_filter_retries_unique_source_positions_and_stops_after_the_last_required_row(
+        self,
+    ) -> None:
+        # given
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "retention.hdf5")
+            rng_seed = 54
+            proposal_order = np.random.default_rng(rng_seed).permutation(7)
+            patterns = np.eye(3, dtype=np.float32)[
+                np.array([[0, 0], [1, 1], [0, 0], [2, 2], [0, 0], [0, 1], [1, 2]])
+            ]
+            source_rows = np.empty_like(patterns)
+            source_rows[proposal_order] = patterns
+            with h5py.File(path, "w") as file:
+                file.attrs["wavelengths_um"] = [3.0, 4.0]
+                _write_split(file, DatasetType.TEST, {2: 7}, 2)
+                file["TEST/num_layers=2/chunk_idx=0/RTA"][:] = source_rows
+            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.99)
+            similarity.accept(patterns[:1])
+            accept = similarity.accept
+            visited = []
+
+            def accept_candidates(rows):
+                self.assertGreater(len(rows), 0)
+                visited.extend(rows)
+                self.assertLessEqual(len(visited), len(source_rows))
+                return accept(rows)
+
+            # when
+            with patch.object(similarity, "accept", side_effect=accept_candidates):
+                result = sample_retention_split(
+                    path, DatasetType.TEST, 3, rng_seed, similarity_filter=similarity
+                )
+
+            # then
+            expected = np.sort(proposal_order[[1, 3, 5]])
+            np.testing.assert_array_equal(visited, patterns[:6])
+            np.testing.assert_array_equal(
+                result.metadata["retention_source_index"], expected
+            )
+            np.testing.assert_array_equal(result.target_rta, source_rows[expected])
+
     def test_seeded_retention_keeps_numeric_chunk_order_and_exact_source_spectra(
         self,
     ) -> None:
@@ -107,6 +223,16 @@ class TestRetentionSamplerStratification(unittest.TestCase):
             results = sample_retention_targets(source_path, 5, 5, seed=99)
 
             # then
+            held_out = results[DatasetType.TEST]
+            np.testing.assert_array_equal(
+                held_out.target_rta,
+                results[DatasetType.TRAIN].target_rta[:0],
+                strict=True,
+            )
+            for name, column in results[DatasetType.TRAIN].metadata.items():
+                np.testing.assert_array_equal(
+                    held_out.metadata[name], column[:0], strict=True
+                )
             for split, selected in (
                 (DatasetType.TRAIN, [0, 2, 4, 5, 6]),
                 (DatasetType.VALIDATION, [1, 2, 3, 5, 6]),

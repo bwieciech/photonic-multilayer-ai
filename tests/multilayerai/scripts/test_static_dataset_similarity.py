@@ -12,7 +12,6 @@ from multilayerai.configuration.dataset_configuration import (
     DatasetConfiguration,
     MaterialConfiguration,
 )
-from multilayerai.dataset import DatasetType
 from multilayerai.scripts import generate_static_dataset
 
 
@@ -65,14 +64,9 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
                 "sample_structure",
                 return_value=([1], [lambda _: 1.0], [0.15]),
             ) as sample,
-            patch.object(np.random, "randint", wraps=np.random.randint) as randint,
-            patch.object(np.random, "choice", wraps=np.random.choice) as choice,
-            patch.object(generate_static_dataset, "time") as clock,
             redirect_stdout(progress),
         ):
-            clock.perf_counter.side_effect = [10.0, 12.9]
             generate_static_dataset.generate_dataset(
-                DatasetType.TRAIN,
                 config,
                 materials,
                 dict(zip(names, range(3))),
@@ -82,27 +76,14 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
 
         # then
         self.assertEqual(
-            [call.args for call in randint.call_args_list],
-            [(1, 2, 5), (2, 3, 2), (2, 3, 2), (2, 3, 1)],
-        )
-        self.assertEqual(
             [len(set(call.args[2])) for call in sample.call_args_list], [2] * 5
         )
-        pool_draws = [call for call in choice.call_args_list if len(call.args) == 2]
-        self.assertEqual(len(pool_draws), 5)
-        for draw in pool_draws:
-            self.assertEqual(draw.args[1], 2)
-            self.assertIs(draw.kwargs["replace"], False)
         self.assertEqual(
             progress.getvalue().splitlines(),
             [
-                "Rows to generate: 5",
-                "Generating 5 rows for the TRAIN dataset",
-                "---> Generating 5 structures with 1 layers",
-                "-> Chunk 1/3. Remaining structures: 2",
-                "-> Chunk 2/3. Remaining structures: 2",
-                "-> Chunk 3/3. Remaining structures: 1",
-                "=== Generated 5 structures with 1 layers in 2s ===",
+                "1 layers: accepted 2/5 after 2 attempts",
+                "1 layers: accepted 4/5 after 4 attempts",
+                "1 layers: accepted 5/5 after 5 attempts",
             ],
         )
         with h5py.File(Path(directory.name) / "dataset.hdf5") as file:
@@ -124,7 +105,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             num_materials_hi=1,
             num_training_structures=3,
             closest_neighbor_threshold=0.99,
-            max_num_neighbors_above_threshold=0,
+            num_validation_structures=0,
         )
         materials = {
             name: MaterialConfiguration(name, lambda _: 1.0, False, 0.1, 0.2)
@@ -145,7 +126,6 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             ),
         ):
             generate_static_dataset.generate_dataset(
-                DatasetType.TRAIN,
                 config,
                 materials,
                 {"Air": 0, "X": 1},
@@ -172,7 +152,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             num_materials_hi=1,
             num_training_structures=3,
             closest_neighbor_threshold=0.99,
-            max_num_neighbors_above_threshold=0,
+            num_validation_structures=0,
         )
         indices = {"Air": 0, "X": 1, "Y": 2}
         materials = {
@@ -201,7 +181,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             ),
         ):
             generate_static_dataset.generate_dataset(
-                DatasetType.TRAIN, config, materials, indices, list(indices), [4.0]
+                config, materials, indices, list(indices), [4.0]
             )
 
         # then
