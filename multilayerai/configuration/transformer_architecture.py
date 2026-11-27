@@ -2,7 +2,15 @@ from typing import Literal, Optional
 
 
 TransformerNormStyle = Literal["post", "pre"]
+PositionEmbeddingType = Literal["rope", "learned_absolute", "sinusoidal"]
 DEFAULT_FAN_P_RATIO = 0.25
+
+
+def validate_position_embedding_type(position_embedding_type: str) -> None:
+    if position_embedding_type not in ("rope", "learned_absolute", "sinusoidal"):
+        raise ValueError(
+            "position_embedding_type must be 'rope', 'learned_absolute', or 'sinusoidal'."
+        )
 
 
 def resolve_transformer_norm_style(

@@ -84,6 +84,7 @@ def build_model(
         num_decoder_blocks=configuration.num_decoder_blocks,
         num_wavelengths=dataset.num_wavelengths,
         is_fanformer=configuration.is_fanformer,
+        position_embedding_type=configuration.position_embedding_type,
         fan_p_ratio=configuration.fan_p_ratio,
         rta_mean=torch.zeros(3),
         rta_std=torch.ones(3),
@@ -179,16 +180,18 @@ class TestTrainerCheckpointLoading(unittest.TestCase):
         # given
         with tempfile.TemporaryDirectory() as directory:
             config = build_configuration("sft", directory)
+            source_config = replace(
+                config,
+                dataset_path=os.path.join(directory, "removed.hdf5"),
+                position_embedding_type="sinusoidal",
+            )
             with RTADataset(
                 config.dataset_path, cache_data=False, dataset_type=DatasetType.TRAIN
             ) as dataset:
-                model = build_model(config, dataset)
-            old_config = replace(
-                config, dataset_path=os.path.join(directory, "removed.hdf5")
-            )
+                model = build_model(source_config, dataset)
             torch.save(
                 {
-                    "configuration": asdict(old_config),
+                    "configuration": asdict(source_config),
                     "model_state_dict": model.state_dict(),
                 },
                 Path(directory) / CHECKPOINT_FILENAME,
@@ -226,6 +229,10 @@ class TestTrainerCheckpointLoading(unittest.TestCase):
                 saved["configuration"]["dataset_path"], config.dataset_path
             )
             self.assertIn("dataset_metadata", saved)
+            self.assertEqual(
+                saved["configuration"]["position_embedding_type"], "sinusoidal"
+            )
+            self.assertIn("positional_encoder._encoding", saved["model_state_dict"])
 
     def test_saved_checkpoints_load_with_weights_only_for_every_training_method(
         self,

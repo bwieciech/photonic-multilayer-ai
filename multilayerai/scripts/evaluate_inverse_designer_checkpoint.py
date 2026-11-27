@@ -79,6 +79,7 @@ def evaluate_checkpoint(
         "seed": seed,
         "training_method": config.training_method,
         "is_fanformer": config.is_fanformer,
+        "position_embedding_type": config.position_embedding_type,
         "tmm_backend_trained_with": config.tmm_backend,
         "reward_mode_trained_with": config.reward_mode,
         "evaluation_tmm_backend": "vectorized",

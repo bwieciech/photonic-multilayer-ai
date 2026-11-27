@@ -54,6 +54,16 @@ The default `fan_p_ratio` is 0.25. For an embedding of width 128, this gives 32 
 features. A custom ratio can be at most 0.5 and must allocate at least one feature per trigonometric branch
 after rounding down.
 
+Both models default to `"position_embedding_type": "rope"` in the training JSON. RoPE rotates adjacent pairs
+of query and key channels in each attention head. An odd-width head passes its last channel through.
+The inverse decoder's cross-attention indexes queries by layer-sequence position and keys by wavelength-bin
+position, each starting at zero. [RoFormer, Section 3.2](https://arxiv.org/pdf/2104.09864#page=5)
+
+Both models also accept `"learned_absolute"` and `"sinusoidal"`. The former learns a vector for each position,
+and the latter adds fixed sine and cosine vectors. The inverse designer indexes wavelength bins and decoder
+steps separately. Parallel forward predictors learn separate tables in learned mode and share the fixed
+sinusoidal table. Resuming with the field omitted uses the checkpoint's saved encoding.
+
 The `activation` setting controls the task output heads in both models and the standard Transformer's feed-forward
 blocks. It defaults to `gelu` and also accepts `relu`, `sigmoid`, or `tanh`.
 

@@ -521,12 +521,13 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
 
         # then
         self.assertIsInstance(output, InverseDesignerStepOutput)
+        self.assertEqual(output.batch_size, torch.Size((batch_size, sequence_length)))
         self.assertEqual(output.material_logits.shape, (batch_size, sequence_length, 5))
         self.assertEqual(output.thickness_mu.shape, (batch_size, sequence_length, 5))
         self.assertEqual(output.thickness_kappa.shape, (batch_size, sequence_length, 5))
         self.assertEqual(output.value.shape, (batch_size, sequence_length, 1))
-        self.assertTrue(torch.isinf(output.material_logits[..., 0]).all())
-        self.assertTrue(torch.isinf(output.material_logits[..., 1]).all())
+        self.assertTrue(torch.isneginf(output.material_logits[..., 0]).all())
+        self.assertTrue(torch.isneginf(output.material_logits[..., 1]).all())
         self.assertTrue(torch.isfinite(output.material_logits[..., 3]).all())
         self.assertTrue(torch.isfinite(output.thickness_mu).all())
         self.assertTrue(torch.isfinite(output.thickness_kappa).all())
@@ -557,7 +558,7 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
         )
 
         # then
-        self.assertTrue(torch.isinf(output.material_logits[..., 4]).all())
+        self.assertTrue(torch.isneginf(output.material_logits[..., 4]).all())
 
     def test_forward_applies_3d_action_mask_per_step(self) -> None:
         # given
@@ -585,8 +586,8 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
         )
 
         # then
-        self.assertTrue(torch.isinf(output.material_logits[0, 0, 4]))
-        self.assertTrue(torch.isinf(output.material_logits[0, 1, 3]))
+        self.assertTrue(torch.isneginf(output.material_logits[0, 0, 4]))
+        self.assertTrue(torch.isneginf(output.material_logits[0, 1, 3]))
         self.assertTrue(torch.isfinite(output.material_logits[0, 0, 3]))
         self.assertTrue(torch.isfinite(output.material_logits[0, 1, 4]))
 
@@ -595,8 +596,12 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
         model = self._create_model()
 
         # when & then
-        with self.assertRaises(ValueError):
-            _ = model._encode_rta_context(torch.zeros((2, 4)))
+        for shape in ((2, 3), (2, 4, 2), (2, 4)):
+            with (
+                self.subTest(shape=shape),
+                self.assertRaisesRegex(ValueError, "Invalid RTA shape"),
+            ):
+                model._encode_rta_context(torch.zeros(shape))
 
 
 class TestTransformerInverseDesignerRtaContextEncoder(unittest.TestCase):
@@ -646,6 +651,52 @@ class TestTransformerInverseDesignerRtaContextEncoder(unittest.TestCase):
             encoder_num_heads=encoder_num_heads,
             encoder_ff_hidden_dim=encoder_ff_hidden_dim,
         )
+
+    def test_rotary_decoding_is_causal_and_distinguishes_wavelength_order_with_or_without_an_encoder(
+        self,
+    ) -> None:
+        # given
+        spectrum = torch.tensor(
+            [[[0.7, 0.1, 0.2], [0.4, 0.4, 0.2], [0.1, 0.2, 0.7], [0.1, 0.6, 0.3]]]
+        )
+        materials = torch.tensor([[1, 3, 4]])
+        thicknesses = torch.tensor([[0.12, 0.23, 0.31]])
+        for depth in (0, 1):
+            with self.subTest(encoder_depth=depth):
+                model = self._create_model(
+                    num_encoder_blocks=depth,
+                    encoder_num_heads=2,
+                    encoder_ff_hidden_dim=12,
+                )
+                generator = torch.Generator().manual_seed(91)
+                with torch.no_grad():
+                    for parameter in model.parameters():
+                        parameter.normal_(std=0.4, generator=generator)
+
+                # when
+                full = model(spectrum, materials, thicknesses)
+                prefix = model(spectrum, materials[:, :2], thicknesses[:, :2])
+                reversed_spectrum = model(spectrum.flip(1), materials, thicknesses)
+
+                # then
+                torch.testing.assert_close(
+                    model._encode_rta_context_pre(spectrum), model.rta_encoder(spectrum)
+                )
+                for encoder in model.rta_encoder_blocks:
+                    self.assertTrue(encoder.self_attention.mha.use_rotary_embeddings)
+                for decoder in model.decoder_blocks:
+                    self.assertTrue(
+                        decoder._causal_self_attention.mha.use_rotary_embeddings
+                    )
+                    self.assertTrue(decoder._cross_attention.mha.use_rotary_embeddings)
+                torch.testing.assert_close(
+                    prefix.material_logits, full.material_logits[:, :2]
+                )
+                self.assertFalse(
+                    torch.allclose(
+                        full.material_logits, reversed_spectrum.material_logits
+                    )
+                )
 
     def test_encode_rta_context_returns_context_pre_when_encoder_disabled(self) -> None:
         # given

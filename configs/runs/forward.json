@@ -2,6 +2,7 @@
   "dataset_path": "data/static/dataset.hdf5",
   "output_path": "runs/forward",
   "embedding_size": 32,
+  "position_embedding_type": "rope",
   "ff_hidden_dim": 64,
   "num_heads": 4,
   "num_encoder_blocks": 1,

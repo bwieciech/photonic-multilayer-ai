@@ -292,6 +292,35 @@ class TestOptimizedTransformerRTAPredictor(unittest.TestCase):
                     model(materials, thicknesses),
                 )
 
+    def test_rotary_predictors_distinguish_layer_order_and_ignore_a_common_position_shift(
+        self,
+    ) -> None:
+        # given
+        materials = torch.tensor([[1, 2, 3, 4]])
+        thicknesses = torch.tensor([[0.1, 0.3, 0.2, 0.4]])
+        for depth in (2, [1, 2]):
+            with self.subTest(depth=depth):
+                model = TransformerRTAPredictor(6, 8, 0, 2, 12, depth, 3, max_seq_len=2)
+                generator = torch.Generator().manual_seed(72)
+                with torch.no_grad():
+                    for parameter in model.parameters():
+                        parameter.normal_(std=0.4, generator=generator)
+
+                # when
+                original = model(materials, thicknesses)
+                shifted = model(
+                    torch.nn.functional.pad(materials, (3, 0)),
+                    torch.nn.functional.pad(thicknesses, (3, 0)),
+                )
+                reversed_layers = model(materials.flip(1), thicknesses.flip(1))
+
+                # then
+                self.assertIsNone(model.positional_embedder)
+                for block in model.encoder_blocks:
+                    self.assertTrue(block.self_attention.mha.use_rotary_embeddings)
+                torch.testing.assert_close(shifted, original)
+                self.assertFalse(torch.allclose(reversed_layers, original))
+
     def test_create_padding_mask_all_padding_sequences_expand_for_instances(self):
         # given
         batch_size = 2

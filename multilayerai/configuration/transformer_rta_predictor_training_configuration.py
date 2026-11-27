@@ -1,12 +1,14 @@
 from dataclasses import dataclass
-from typing import Collection, Optional, Union
+from typing import Any, Collection, Mapping, Optional, Self, Union
 
 from multilayerai.activation import DEFAULT_ACTIVATION
 from multilayerai.configuration.transformer_architecture import (
     DEFAULT_FAN_P_RATIO,
+    PositionEmbeddingType,
     TransformerNormStyle,
     periodic_feature_count,
     resolve_transformer_norm_style,
+    validate_position_embedding_type,
 )
 
 
@@ -32,8 +34,14 @@ class TransformerRTAPredictorTrainingConfiguration:
     cache_data: bool = False
     resume_checkpoint_dir: Optional[str] = None
     evaluate_test_on_finish: bool = True
+    position_embedding_type: PositionEmbeddingType = "rope"
+
+    @classmethod
+    def from_saved_dict(cls, settings: Mapping[str, Any]) -> Self:
+        return cls(**{"activation": "relu", **settings})
 
     def __post_init__(self) -> None:
+        validate_position_embedding_type(self.position_embedding_type)
         if not isinstance(self.evaluate_test_on_finish, bool):
             raise ValueError("evaluate_test_on_finish must be a boolean.")
         self.transformer_norm_style = resolve_transformer_norm_style(

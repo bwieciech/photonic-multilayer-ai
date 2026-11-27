@@ -41,6 +41,7 @@ def build_configuration_payload(refractive_indices_dir: str) -> dict:
         "eval_batch_size": 4,
         "num_epochs": 1,
         "embedding_size": 16,
+        "position_embedding_type": "sinusoidal",
         "decoder_ff_hidden_dim": 32,
         "decoder_num_heads": 2,
         "num_decoder_blocks": 1,
@@ -98,6 +99,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
             num_decoder_blocks=config.num_decoder_blocks,
             num_wavelengths=self._dataset.num_wavelengths,
             is_fanformer=config.is_fanformer,
+            position_embedding_type=config.position_embedding_type,
             fan_p_ratio=config.fan_p_ratio,
             rta_mean=torch.tensor([0.4, 0.2, 0.4]),
             rta_std=torch.tensor([0.3, 0.3, 0.3]),
@@ -123,6 +125,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
         self.assertEqual(config.embedding_size, 16)
         self.assertEqual(config.max_eval_batches, 2)
         self.assertEqual(config.activation, "relu")
+        self.assertEqual(config.position_embedding_type, "sinusoidal")
 
     def test_build_model_rejects_a_changed_material_vocabulary(self):
         from multilayerai.training.per_target.metadata import build_dataset_metadata
@@ -155,6 +158,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
         loaded = load_run_configuration(self._run_dir)
         self.assertEqual(loaded.embedding_size, 16)
         self.assertEqual(loaded.activation, "relu")
+        self.assertEqual(loaded.position_embedding_type, "sinusoidal")
 
     def test_best_checkpoint_precedes_latest_and_reads_its_configuration_on_cpu(
         self,
@@ -223,6 +227,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
             build_configuration_payload(self._refractive_indices_tmp.name),
             is_fanformer=True,
             fan_p_ratio=0.375,
+            position_embedding_type="rope",
         )
         with open(os.path.join(self._run_dir, "configuration.json"), "w") as file:
             json.dump(settings, file)

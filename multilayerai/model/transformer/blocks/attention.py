@@ -22,6 +22,7 @@ class ResidualAttention(torch.nn.Module):
         *,
         is_fanformer: bool = False,
         fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
+        use_rotary_embeddings: bool = False,
     ) -> None:
         super().__init__()
         self.transformer_norm_style = resolve_transformer_norm_style(
@@ -33,7 +34,11 @@ class ResidualAttention(torch.nn.Module):
             else None
         )
         self.mha = MultiheadAttention(
-            embedding_size, num_heads, n_instances, bias=not is_fanformer
+            embedding_size,
+            num_heads,
+            n_instances,
+            bias=not is_fanformer,
+            use_rotary_embeddings=use_rotary_embeddings,
         )
         self.layer_norm = (
             LayerNorm(embedding_size, n_instances)

@@ -1,6 +1,27 @@
 import math
+from typing import Optional
 
 import torch
+
+from multilayerai.configuration.transformer_architecture import (
+    PositionEmbeddingType,
+    validate_position_embedding_type,
+)
+from multilayerai.model.layers.embedding import Embedding
+
+
+def add_absolute_positions(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    length = x.size(-2)
+    if length > table.size(-2):
+        raise ValueError(
+            f"Sequence length {length} exceeds positional capacity {table.size(-2)}."
+        )
+    return x + table[..., :length, :].to(x)
+
+
+class LearnedAbsolutePositionalEncoding(Embedding):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return add_absolute_positions(x, self.weight)
 
 
 class SinusoidalPositionalEncoding(torch.nn.Module):
@@ -18,6 +39,25 @@ class SinusoidalPositionalEncoding(torch.nn.Module):
         )
         self.register_buffer("_encoding", encoding)
 
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._encoding
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        encoding = self._encoding[: x.size(1)].to(device=x.device, dtype=x.dtype)
-        return x + encoding
+        return add_absolute_positions(x, self.weight)
+
+
+def build_absolute_position_encoding(
+    position_embedding_type: PositionEmbeddingType,
+    sequence_length: int,
+    embedding_size: int,
+    n_instances: Optional[int] = None,
+    *,
+    learned_embedding_class: type[Embedding] = LearnedAbsolutePositionalEncoding,
+) -> Optional[Embedding | SinusoidalPositionalEncoding]:
+    validate_position_embedding_type(position_embedding_type)
+    if position_embedding_type == "learned_absolute":
+        return learned_embedding_class(sequence_length, embedding_size, n_instances)
+    if position_embedding_type == "sinusoidal":
+        return SinusoidalPositionalEncoding(sequence_length, embedding_size)
+    return None

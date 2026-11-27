@@ -10,6 +10,31 @@ from multilayerai.model.transformer.blocks.feed_forward import FeedForward
 
 
 class TestTransformerBlockWiring(unittest.TestCase):
+    def test_standalone_blocks_default_to_content_attention_when_positions_are_added_upstream(
+        self,
+    ) -> None:
+        # given
+        generator = torch.Generator().manual_seed(938)
+        states = torch.randn(2, 3, 4, generator=generator)
+        context = torch.randn(2, 5, 4, generator=generator)
+        mask = torch.zeros(2, 2, 3, 3)
+        for block_type, inputs in (
+            (EncoderBlock, (states, mask)),
+            (DecoderBlock, (states, context, mask)),
+        ):
+            with self.subTest(block=block_type.__name__):
+                block = block_type(4, 4, 2, 8, "gelu")
+                reference = block_type(4, 4, 2, 8, "gelu", use_rotary_embeddings=False)
+                with torch.no_grad():
+                    for parameter in block.parameters():
+                        parameter.normal_(std=0.4, generator=generator)
+                reference.load_state_dict(block.state_dict())
+
+                # when / then
+                torch.testing.assert_close(
+                    block(*inputs), reference(*inputs), rtol=0, atol=0
+                )
+
     def test_default_blocks_apply_post_norm_and_disabled_norm_preserves_the_residual(
         self,
     ) -> None:

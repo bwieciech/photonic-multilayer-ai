@@ -11,6 +11,7 @@
   "num_workers": 0,
   "cache_data": true,
   "embedding_size": 32,
+  "position_embedding_type": "rope",
   "decoder_ff_hidden_dim": 64,
   "decoder_num_heads": 4,
   "num_decoder_blocks": 1,

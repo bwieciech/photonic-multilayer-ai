@@ -135,6 +135,33 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = TransformerInverseDesignerTrainingConfiguration(**kwargs)
 
+    def test_training_can_disable_individual_loss_terms_and_evaluate_a_single_batch(
+        self,
+    ) -> None:
+        # given
+        settings = dict(
+            dataset_path="data",
+            refractive_indices_dir="indices",
+            output_path="runs",
+            sft_thickness_loss_weight=0,
+            reward_shape_weight=0,
+            reward_l1_weight=0,
+            reward_band_weight=0,
+        )
+
+        # when
+        config = TransformerInverseDesignerTrainingConfiguration(
+            **settings, max_eval_batches=1
+        )
+        config.validate()
+
+        # then
+        self.assertEqual(config.max_eval_batches, 1)
+        with self.assertRaisesRegex(ValueError, "max_eval_batches"):
+            TransformerInverseDesignerTrainingConfiguration(
+                **settings, max_eval_batches=0
+            )
+
     def test_validate_rejects_invalid_configuration_values(self) -> None:
         # given
         valid_kwargs = {

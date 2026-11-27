@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from multilayerai.activation import DEFAULT_ACTIVATION, get_activation_instance
 from multilayerai.configuration.transformer_architecture import (
     DEFAULT_FAN_P_RATIO,
+    PositionEmbeddingType,
     TransformerNormStyle,
     resolve_transformer_norm_style,
 )
@@ -18,7 +19,10 @@ from multilayerai.model.abstract_inverse_designer import (
     InverseDesignerDecodeOutput,
     InverseDesignerStepOutput,
 )
-from multilayerai.model.layers import Linear, Embedding, SinusoidalPositionalEncoding
+from multilayerai.model.layers import Linear, Embedding
+from multilayerai.model.layers.positional_encoding import (
+    build_absolute_position_encoding,
+)
 from multilayerai.model.transformer.blocks.decoder import DecoderBlock
 from multilayerai.model.transformer.blocks.encoder import EncoderBlock
 from multilayerai.utils.inverse_designer_action_mask import (
@@ -80,6 +84,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         encoder_ff_hidden_dim: Optional[int] = None,
         is_fanformer: bool = False,
         fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
+        position_embedding_type: PositionEmbeddingType = "rope",
     ) -> None:
         super().__init__()
 
@@ -92,6 +97,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         self.decoder_ff_hidden_dim = decoder_ff_hidden_dim
         self.embedding_size = embedding_size
         self.max_seq_len = max_seq_len
+        self.position_embedding_type = position_embedding_type
         self.transformer_norm_style = resolve_transformer_norm_style(
             transformer_norm_style, is_fanformer, use_layer_norm
         )
@@ -112,8 +118,11 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         self.normalized_thickness_epsilon: float = 1e-6
 
         self.rta_encoder = Linear(3, embedding_size)
-        self.rta_positional_encoder = SinusoidalPositionalEncoding(
-            num_wavelengths, embedding_size=3
+        self.rta_positional_encoder = (
+            build_absolute_position_encoding(
+                position_embedding_type, num_wavelengths, 3
+            )
+            or torch.nn.Identity()
         )
         (
             self.num_encoder_blocks,
@@ -140,6 +149,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                         fan_p_ratio,
                         use_layer_norm,
                         self.transformer_norm_style,
+                        use_rotary_embeddings=position_embedding_type == "rope",
                     )
                     for _ in range(self.num_encoder_blocks)
                 ]
@@ -147,8 +157,11 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
 
         self.material_embeddings = Embedding(num_tokens, embedding_size)
         self.thickness_encoder = Linear(1, embedding_size)
-        self.positional_encoder = SinusoidalPositionalEncoding(
-            max_seq_len, embedding_size
+        self.positional_encoder = (
+            build_absolute_position_encoding(
+                position_embedding_type, max_seq_len, embedding_size
+            )
+            or torch.nn.Identity()
         )
 
         self.decoder_blocks = torch.nn.ModuleList(
@@ -163,6 +176,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                     fan_p_ratio,
                     use_layer_norm,
                     self.transformer_norm_style,
+                    use_rotary_embeddings=position_embedding_type == "rope",
                 )
                 for _ in range(num_decoder_blocks)
             ]

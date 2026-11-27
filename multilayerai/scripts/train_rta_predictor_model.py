@@ -314,22 +314,26 @@ def validate_resume_configuration(
     dataset: RTADataset,
     *,
     inherit_activation: bool = False,
+    inherit_position_embedding_type: bool = False,
 ) -> TransformerRTAPredictorTrainingConfiguration:
     saved = checkpoint.get("configuration")
     if saved is None:
         # Older checkpoints kept their configuration only in the run directory.
         with open(os.path.join(resume_dir, "configuration.json")) as file:
             saved = json.load(file)
-    previous = TransformerRTAPredictorTrainingConfiguration(
-        **{"activation": "relu", **saved}
-    )
+    previous = TransformerRTAPredictorTrainingConfiguration.from_saved_dict(saved)
     if inherit_activation:
         config = replace(config, activation=previous.activation)
+    if inherit_position_embedding_type:
+        config = replace(
+            config, position_embedding_type=previous.position_embedding_type
+        )
     for field in (
         "embedding_size",
         "ff_hidden_dim",
         "num_heads",
         "num_encoder_blocks",
+        "position_embedding_type",
         "activation",
         "use_layer_norm",
         "transformer_norm_style",
@@ -388,6 +392,7 @@ def main() -> None:
             val_dataset,
             trust_legacy_checkpoint=args.trust_legacy_checkpoint,
             inherit_activation="activation" not in settings,
+            inherit_position_embedding_type="position_embedding_type" not in settings,
         )
 
 
@@ -398,6 +403,7 @@ def train_configured_predictor(
     *,
     trust_legacy_checkpoint: bool,
     inherit_activation: bool,
+    inherit_position_embedding_type: bool = False,
 ) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     # Sequences include the start, incident medium, substrate and end tokens.
@@ -415,19 +421,26 @@ def train_configured_predictor(
             model_state = checkpoint["model_state_dict"]
         else:
             model_state = checkpoint["model"].state_dict()
-        capacity = model_state["positional_embedder.W"].shape[-2]
-        if capacity < required_positions:
-            raise ValueError(
-                f"Checkpoint positional capacity {capacity} cannot accommodate "
-                f"dataset sequences of length {required_positions}."
-            )
         model_training_config = validate_resume_configuration(
             checkpoint,
             resume_dir,
             model_training_config,
             train_dataset,
             inherit_activation=inherit_activation,
+            inherit_position_embedding_type=inherit_position_embedding_type,
         )
+        if model_training_config.position_embedding_type != "rope":
+            table_key = (
+                "positional_embedder.W"
+                if model_training_config.position_embedding_type == "learned_absolute"
+                else "positional_embedder._encoding"
+            )
+            capacity = model_state[table_key].shape[-2]
+            if capacity < required_positions:
+                raise ValueError(
+                    f"Checkpoint positional capacity {capacity} cannot accommodate "
+                    f"dataset sequences of length {required_positions}."
+                )
         if checkpoint.get("dataset_id") not in (None, train_dataset.dataset_id):
             raise ValueError(
                 "Cannot resume forward training with a different dataset identity."
@@ -442,6 +455,7 @@ def train_configured_predictor(
         ff_hidden_dim=model_training_config.ff_hidden_dim,
         num_encoder_blocks=model_training_config.num_encoder_blocks,
         num_wavelengths=len(train_dataset.wavelengths_um),
+        position_embedding_type=model_training_config.position_embedding_type,
         is_fanformer=model_training_config.is_fanformer,
         fan_p_ratio=model_training_config.fan_p_ratio,
         activation=model_training_config.activation,

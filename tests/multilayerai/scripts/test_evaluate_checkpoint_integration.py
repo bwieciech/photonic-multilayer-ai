@@ -53,6 +53,7 @@ class TestEvaluationIntegration(unittest.TestCase):
             "encoder_ff_hidden_dim": None,
             "max_seq_len": 8,
             "is_fanformer": True,
+            "position_embedding_type": "rope",
             "activation": "gelu",
             "t_min_um": 0.01,
             "t_max_um": 0.5,
@@ -286,6 +287,7 @@ class TestEvaluationIntegration(unittest.TestCase):
         # then
         self.assertEqual(payload["training_method"], "ppo")
         self.assertIs(payload["is_fanformer"], True)
+        self.assertEqual(payload["position_embedding_type"], "rope")
         self.assertEqual(payload["decode"], "greedy")
         self.assertEqual(payload["reward_mode_trained_with"], "shape_aware")
         self.assertEqual(payload["evaluation_reward_mode"], "l1")

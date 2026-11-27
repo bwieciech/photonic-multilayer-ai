@@ -5,6 +5,11 @@ import torch
 import einops
 from torch import nn, Tensor
 
+from multilayerai.model.layers.rotary_position_embedding import (
+    apply_rotary_position_embedding,
+    rotary_position_factors,
+)
+
 
 class HeadOutPatchSpec(TypedDict):
     head_index: int
@@ -22,6 +27,7 @@ class MultiheadAttention(nn.Module):
         init_range: float = 0.02,
         *,
         bias: bool = True,
+        use_rotary_embeddings: bool = False,
     ) -> None:
         super().__init__()
         assert (
@@ -31,6 +37,7 @@ class MultiheadAttention(nn.Module):
         self.n_heads = n_heads
         self.n_instances = n_instances
         self.head_dim = head_dim = embed_dim // n_heads
+        self.use_rotary_embeddings = use_rotary_embeddings
 
         prefix = () if n_instances is None else (n_instances,)
         projection_shape = (*prefix, n_heads, embed_dim, head_dim)
@@ -105,6 +112,10 @@ class MultiheadAttention(nn.Module):
 
         Q = self._project(query, self.W_Q, self.b_Q)
         K = self._project(key, self.W_K, self.b_K)
+        if self.use_rotary_embeddings:
+            factors = rotary_position_factors(Q, max(Q.size(1), K.size(1)))
+            Q = apply_rotary_position_embedding(Q, factors)
+            K = apply_rotary_position_embedding(K, factors)
         V = self._project(value, self.W_V, self.b_V)
         if self.value_override is not None:
             if self.value_override.shape != V.shape:

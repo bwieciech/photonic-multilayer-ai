@@ -145,6 +145,45 @@ class TestForwardTrainingResume(unittest.TestCase):
                 "Checkpoint architecture mismatch for activation: 'tanh' != 'relu'.",
             )
 
+    def test_programmatic_resume_rejects_a_changed_position_type_by_default(
+        self,
+    ) -> None:
+        # given
+        run = self.run_training("sinusoidal", position_embedding_type="sinusoidal")
+        checkpoint = torch.load(run / "checkpoint.pth", weights_only=True)
+        config = TransformerRTAPredictorTrainingConfiguration(
+            **{
+                **checkpoint["configuration"],
+                "position_embedding_type": "learned_absolute",
+                "resume_checkpoint_dir": str(run),
+            }
+        )
+        with (
+            RTADataset(
+                str(self.dataset), cache_data=False, dataset_type=DatasetType.TRAIN
+            ) as train,
+            RTADataset(
+                str(self.dataset), cache_data=False, dataset_type=DatasetType.VALIDATION
+            ) as validation,
+        ):
+            # when / then
+            with self.assertRaisesRegex(
+                ValueError, "architecture mismatch for position_embedding_type"
+            ):
+                train_rta_predictor_model.validate_resume_configuration(
+                    checkpoint, str(run), config, train
+                )
+            with self.assertRaisesRegex(
+                ValueError, "architecture mismatch for position_embedding_type"
+            ):
+                train_rta_predictor_model.train_configured_predictor(
+                    config,
+                    train,
+                    validation,
+                    trust_legacy_checkpoint=False,
+                    inherit_activation=False,
+                )
+
     def test_resume_rejects_a_changed_fourier_architecture_or_ratio(self) -> None:
         # given
         config = TransformerRTAPredictorTrainingConfiguration(
@@ -272,7 +311,11 @@ class TestForwardTrainingResume(unittest.TestCase):
             "train_model",
             wraps=train_rta_predictor_model.train_model,
         ) as training:
-            original = self.run_training("legacy-objects", activation="tanh")
+            original = self.run_training(
+                "legacy-objects",
+                activation="tanh",
+                position_embedding_type="learned_absolute",
+            )
         torch.save(
             {
                 "model": training.call_args.args[0],
@@ -293,29 +336,39 @@ class TestForwardTrainingResume(unittest.TestCase):
         # then
         saved = torch.load(resumed / "checkpoint.pth", weights_only=True)
         self.assertEqual(saved["configuration"]["activation"], "tanh")
+        self.assertEqual(
+            saved["configuration"]["position_embedding_type"], "learned_absolute"
+        )
         self.assertEqual(saved["epoch"], 2)
         for state in saved["optimizer_state_dict"]["state"].values():
             self.assertEqual(state["step"].item(), 2)
 
     def test_resume_rejects_positional_capacity_one_short_of_the_dataset(self) -> None:
         # given
-        original = self.run_training("short-capacity")
-        path = original / "checkpoint.pth"
-        saved = torch.load(path, weights_only=True)
-        positions = saved["model_state_dict"]["positional_embedder.W"]
-        saved["model_state_dict"]["positional_embedder.W"] = positions[..., :-1, :]
-        torch.save(saved, path)
+        for mode, key in (
+            ("learned_absolute", "positional_embedder.W"),
+            ("sinusoidal", "positional_embedder._encoding"),
+        ):
+            with self.subTest(mode=mode):
+                original = self.run_training(
+                    f"short-{mode}", position_embedding_type=mode
+                )
+                path = original / "checkpoint.pth"
+                saved = torch.load(path, weights_only=True)
+                positions = saved["model_state_dict"][key]
+                saved["model_state_dict"][key] = positions[..., :-1, :]
+                torch.save(saved, path)
 
-        # when / then
-        with self.assertRaises(ValueError) as error:
-            self.run_training("rejected", resume_checkpoint_dir=str(original))
-        self.assertEqual(
-            str(error.exception),
-            "Checkpoint positional capacity 32 cannot accommodate dataset sequences of length 33.",
-        )
+                # when / then
+                with self.assertRaises(ValueError) as error:
+                    self.run_training("rejected", resume_checkpoint_dir=str(original))
+                self.assertEqual(
+                    str(error.exception),
+                    "Checkpoint positional capacity 32 cannot accommodate dataset sequences of length 33.",
+                )
 
     def test_long_stack_and_equal_shape_incompatible_resumes(self):
-        run = self.run_training("initial")
+        run = self.run_training("initial", position_embedding_type="learned_absolute")
         checkpoint = torch.load(run / "checkpoint.pth", weights_only=True)
         self.assertEqual(
             checkpoint["model_state_dict"]["positional_embedder.W"].shape[-2], 33
@@ -333,6 +386,54 @@ class TestForwardTrainingResume(unittest.TestCase):
             f.attrs.modify("indices_to_materials", json.dumps({1: "Air", 0: "A"}))
         with self.assertRaisesRegex(ValueError, "materials_to_indices"):
             self.run_training("materials", **resume)
+
+    def test_resumed_predictors_match_uninterrupted_training_for_all_position_types(
+        self,
+    ) -> None:
+        # given
+        for mode in ("rope", "learned_absolute", "sinusoidal"):
+            with self.subTest(mode=mode):
+                options = {} if mode == "rope" else {"position_embedding_type": mode}
+                torch.manual_seed(29)
+                full = self.run_training(f"full-{mode}", num_epochs=2, **options)
+                torch.manual_seed(29)
+                initial = self.run_training(f"first-{mode}", **options)
+
+                # when
+                resumed = self.run_training(
+                    f"continued-{mode}",
+                    resume_checkpoint_dir=str(initial),
+                    num_epochs=2,
+                )
+
+                # then
+                expected = torch.load(full / "checkpoint.pth", weights_only=True)
+                actual = torch.load(resumed / "checkpoint.pth", weights_only=True)
+                settings = json.loads((resumed / "configuration.json").read_text())
+                self.assertEqual(settings["position_embedding_type"], mode)
+                self.assertEqual(
+                    actual["configuration"]["position_embedding_type"], mode
+                )
+                self.assertEqual(
+                    "positional_embedder.W" in actual["model_state_dict"],
+                    mode == "learned_absolute",
+                )
+                torch.testing.assert_close(
+                    actual["model_state_dict"],
+                    expected["model_state_dict"],
+                    rtol=0,
+                    atol=0,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "architecture mismatch for position_embedding_type"
+                ):
+                    self.run_training(
+                        "changed",
+                        resume_checkpoint_dir=str(initial),
+                        position_embedding_type=(
+                            "learned_absolute" if mode == "rope" else "rope"
+                        ),
+                    )
 
     def test_fresh_run_defaults_to_gelu_and_resume_inherits_an_explicit_activation(
         self,

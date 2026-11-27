@@ -26,6 +26,8 @@ class EncoderBlock(torch.nn.Module):
         use_layer_norm: bool = True,
         transformer_norm_style: Optional[TransformerNormStyle] = None,
         n_instances: Optional[int] = None,
+        *,
+        use_rotary_embeddings: bool = False,
     ) -> None:
         super().__init__()
         self.self_attention = GlobalSelfAttention(
@@ -36,6 +38,7 @@ class EncoderBlock(torch.nn.Module):
             transformer_norm_style=transformer_norm_style,
             is_fanformer=is_fanformer,
             fan_p_ratio=fan_p_ratio,
+            use_rotary_embeddings=use_rotary_embeddings,
         )
         self.feed_forward = FeedForward(
             input_embedding_size,
