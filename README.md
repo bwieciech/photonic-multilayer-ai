@@ -64,8 +64,20 @@ and the latter adds fixed sine and cosine vectors. The inverse designer indexes 
 steps separately. Parallel forward predictors learn separate tables in learned mode and share the fixed
 sinusoidal table. Resuming with the field omitted uses the checkpoint's saved encoding.
 
-The `activation` setting controls the task output heads in both models and the standard Transformer's feed-forward
-blocks. It defaults to `gelu` and also accepts `relu`, `sigmoid`, or `tanh`.
+The inverse decoder normalizes layer thickness in µm to the interval from 0 to 1 using `t_min_um` and `t_max_um`.
+It retains the normalized thickness and adds one sine/cosine pair per frequency. Set `num_thickness_frequencies` in
+the inverse training JSON to choose the number of frequencies (1 to 126). The default of 8 gives 17 features,
+with frequencies doubling from 1 to 128 cycles across the thickness range. Each material learns a scale for each
+thickness feature. The decoder concatenates the material embedding, role embedding, and scaled Fourier features in
+that order. For embedding width `D` and `K` frequencies, a linear layer maps the resulting `2 * D + 2 * K + 1`
+channels to `D`, followed by the configured activation and position encoding.
+
+The incident Air, a later Air substrate, and sequence markers use only their material and role embeddings.
+A non-Air material receives the layer role while decoding because its substrate status becomes known when EOS follows.
+
+The `activation` setting controls the token projection in the inverse designer.
+It also controls the task output heads in both models and the standard Transformer's feed-forward blocks.
+It defaults to `gelu` and also accepts `relu`, `sigmoid`, or `tanh`.
 
 Both trainers evaluate VALIDATION after each epoch. The inverse trainer selects the greatest validation reward.
 The forward trainer selects the lowest validation MSE for each model depth. `checkpoint.pth` holds resumable training

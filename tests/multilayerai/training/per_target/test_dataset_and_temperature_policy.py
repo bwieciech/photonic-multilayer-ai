@@ -28,8 +28,6 @@ def build_temperature_model(
         is_fanformer=False,
         rta_mean=np.zeros(3, dtype=np.float32),
         rta_std=np.ones(3, dtype=np.float32),
-        thickness_mean=0.2,
-        thickness_std=0.1,
         t_min_um=0.01,
         t_max_um=0.5,
         max_seq_len=7,

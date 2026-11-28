@@ -4,10 +4,12 @@ from typing import Any, Literal, Mapping, Optional, Self
 from multilayerai.activation import DEFAULT_ACTIVATION
 from multilayerai.configuration.transformer_architecture import (
     DEFAULT_FAN_P_RATIO,
+    DEFAULT_NUM_THICKNESS_FREQUENCIES,
     PositionEmbeddingType,
     TransformerNormStyle,
     periodic_feature_count,
     resolve_transformer_norm_style,
+    validate_num_thickness_frequencies,
     validate_position_embedding_type,
 )
 
@@ -65,6 +67,7 @@ class TransformerInverseDesignerTrainingConfiguration:
 
     t_min_um: float = 0.01
     t_max_um: float = 0.50
+    num_thickness_frequencies: int = DEFAULT_NUM_THICKNESS_FREQUENCIES
 
     training_method: Literal["sft", "ppo", "grpo", "dpo"] = "sft"
 
@@ -113,13 +116,9 @@ class TransformerInverseDesignerTrainingConfiguration:
         retired_fields = {"log_to_wandb", "wandb_project", "wandb_run_id"}
         return cls(**{k: v for k, v in settings.items() if k not in retired_fields})
 
-    @classmethod
-    def from_saved_dict(cls, settings: Mapping[str, Any]) -> Self:
-        # Older saved runs could omit the then-default ReLU.
-        return cls.from_dict({"activation": "relu", **settings})
-
     def __post_init__(self) -> None:
         validate_position_embedding_type(self.position_embedding_type)
+        validate_num_thickness_frequencies(self.num_thickness_frequencies)
         if not isinstance(self.evaluate_test_on_finish, bool):
             raise ValueError("evaluate_test_on_finish must be a boolean.")
         if self.seed < 0:

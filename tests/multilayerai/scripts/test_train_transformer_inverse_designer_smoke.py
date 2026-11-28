@@ -40,6 +40,7 @@ class TestTrainTransformerInverseDesignerSmoke(unittest.TestCase):
                 decoder_ff_hidden_dim=64,
                 decoder_num_heads=4,
                 num_decoder_blocks=1,
+                num_thickness_frequencies=3,
                 max_seq_len=16,
                 activation="relu",
                 use_layer_norm=True,
@@ -77,6 +78,15 @@ class TestTrainTransformerInverseDesignerSmoke(unittest.TestCase):
                 weights_only=True,
             )
             self.assertEqual(sft_checkpoint["configuration"]["training_method"], "sft")
+            self.assertEqual(
+                sft_checkpoint["configuration"]["num_thickness_frequencies"], 3
+            )
+            self.assertEqual(
+                sft_checkpoint["model_state_dict"][
+                    "layer_embedding.token_projection.0.W"
+                ].shape,
+                (2 * sft_config.embedding_size + 7, sft_config.embedding_size),
+            )
             self.assertIs(sft_checkpoint["configuration"]["is_fanformer"], True)
             self.assertEqual(
                 sft_checkpoint["configuration"]["transformer_norm_style"], "pre"

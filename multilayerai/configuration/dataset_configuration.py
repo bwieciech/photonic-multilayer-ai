@@ -25,9 +25,9 @@ class DatasetConfiguration:
     wavelength_points: int = 10 * (wavelength_um_hi - wavelength_um_lo) + 1
     num_training_structures: int = 10_000
     num_validation_structures: int = 1_000
+    num_test_structures: int = 0
     closest_neighbor_threshold: Optional[float] = 0.995
     random_seed: Optional[int] = 123
-    num_test_structures: int = 0
     layer_counts_by_split: Optional[Dict[str, Dict[str, int]]] = None
 
     @classmethod

@@ -108,9 +108,7 @@ def build_temperature_controlled_model(
     target_dataset: SingleTargetDataset,
     checkpoint: Mapping[str, Any],
 ) -> TemperatureControlledTransformerInverseDesigner:
-    rta_mean, rta_std, thickness_mean, thickness_std = (
-        extract_checkpoint_normalization_stats_or_raise(checkpoint)
-    )
+    rta_mean, rta_std = extract_checkpoint_normalization_stats_or_raise(checkpoint)
     model = TemperatureControlledTransformerInverseDesigner(
         num_tokens=target_dataset.num_tokens,
         embedding_size=configuration.embedding_size,
@@ -127,8 +125,7 @@ def build_temperature_controlled_model(
         fan_p_ratio=configuration.fan_p_ratio,
         rta_mean=rta_mean,
         rta_std=rta_std,
-        thickness_mean=thickness_mean,
-        thickness_std=thickness_std,
+        num_thickness_frequencies=configuration.num_thickness_frequencies,
         t_min_um=configuration.t_min_um,
         t_max_um=configuration.t_max_um,
         max_seq_len=configuration.max_seq_len,
@@ -152,10 +149,8 @@ def load_fine_tuning_runtime(
     device = torch.device(configuration.device)
     checkpoint = load_checkpoint_file(source_checkpoint_path, map_location="cpu")
     checkpoint_configuration = extract_checkpoint_configuration_or_raise(checkpoint)
-    source_configuration = (
-        TransformerInverseDesignerTrainingConfiguration.from_saved_dict(
-            checkpoint_configuration
-        )
+    source_configuration = TransformerInverseDesignerTrainingConfiguration.from_dict(
+        checkpoint_configuration
     )
     configured_refractive_indices_dir = (
         source_configuration.refractive_indices_dir or ""

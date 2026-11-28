@@ -274,7 +274,7 @@ class TestSFTInverseDesignerTrainingWrapper(unittest.TestCase):
         self.assertIn("material_accuracy", output.metrics)
         self.assertEqual(output.num_examples, 2)
 
-    def test_sanitize_teacher_forcing_thicknesses_replaces_boundary_values(
+    def test_teacher_forcing_fills_boundary_placeholders_and_preserves_observed_thickness(
         self,
     ) -> None:
         # given
@@ -299,66 +299,50 @@ class TestSFTInverseDesignerTrainingWrapper(unittest.TestCase):
             air_material_idx=air_material_idx,
             max_steps=8,
         )
-        substrate_idx = 5
-        layer_idx = 4
         materials = torch.tensor(
             [
                 [
                     start_of_structure_idx,
                     air_material_idx,
-                    layer_idx,
-                    substrate_idx,
+                    4,
+                    5,
                     end_of_structure_idx,
                     padding_idx,
+                    padding_idx,
                 ]
+            ]
+        )
+        current_materials = materials[:, :-1].expand(3, -1)
+        target_materials = materials[:, 1:].expand(3, -1)
+        current_thicknesses = torch.tensor(
+            [
+                [0.18, 0.19, 0.20, 0.0, 0.31, 0.33],
+                [0.18, 0.19, float("nan"), 0.41, 0.31, 0.33],
+                [0.18, 0.19, float("inf"), -0.04, 0.31, 0.33],
             ],
-            dtype=torch.long,
+            dtype=torch.float64,
         )
-        thicknesses = torch.tensor(
-            [[0.0, 0.0, 0.2, 0.0, 0.0, 0.0]], dtype=torch.float32
-        )
-        current_materials = materials[:, :-1]
-        current_thicknesses = thicknesses[:, :-1]
-        target_materials = materials[:, 1:]
-        target_thicknesses = thicknesses[:, 1:]
+        target_thicknesses = torch.tensor(
+            [[0.19, 0.20, 0.42, 0.31, 0.33, 0.34]], dtype=torch.float64
+        ).expand(3, -1)
 
         # when
-        current_sanitized, target_sanitized = (
-            wrapper._sanitize_teacher_forcing_thicknesses(
-                current_materials=current_materials,
-                current_thicknesses=current_thicknesses,
-                target_materials=target_materials,
-                target_thicknesses=target_thicknesses,
+        with torch.device("meta"):
+            current, targets = wrapper._sanitize_teacher_forcing_thicknesses(
+                current_materials,
+                current_thicknesses,
+                target_materials,
+                target_thicknesses,
             )
-        )
 
         # then
-        expected_current = torch.tensor(
-            [
-                [
-                    boundary_thickness_um,
-                    boundary_thickness_um,
-                    0.2,
-                    boundary_thickness_um,
-                    boundary_thickness_um,
-                ]
-            ],
-            dtype=torch.float32,
-        )
-        expected_target = torch.tensor(
-            [
-                [
-                    boundary_thickness_um,
-                    0.2,
-                    boundary_thickness_um,
-                    boundary_thickness_um,
-                    boundary_thickness_um,
-                ]
-            ],
-            dtype=torch.float32,
-        )
-        self.assertTrue(torch.allclose(current_sanitized, expected_current))
-        self.assertTrue(torch.allclose(target_sanitized, expected_target))
+        expected_current = torch.full_like(current, boundary_thickness_um)
+        expected_current[0, 2] = 0.20
+        expected_current[1, 3] = 0.41
+        expected_targets = torch.full_like(targets, boundary_thickness_um)
+        expected_targets[:, 1] = 0.20
+        torch.testing.assert_close(current, expected_current, rtol=0, atol=0)
+        torch.testing.assert_close(targets, expected_targets, rtol=0, atol=0)
 
     def test_build_thickness_mask_includes_substrate_token(self) -> None:
         # given

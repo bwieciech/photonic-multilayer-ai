@@ -27,8 +27,6 @@ class TestInverseDesignerTensorclassesTensorDictIntegration(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.zeros(3, dtype=np.float32)
         rta_std: np.ndarray = np.ones(3, dtype=np.float32)
-        thickness_mean: float = 0.2
-        thickness_std: float = 0.1
         t_min_um: float = 0.01
         t_max_um: float = 0.5
 
@@ -46,8 +44,6 @@ class TestInverseDesignerTensorclassesTensorDictIntegration(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )

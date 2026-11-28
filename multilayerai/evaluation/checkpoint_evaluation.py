@@ -34,7 +34,7 @@ def load_run_configuration(
     configuration_path = os.path.join(run_dir, "configuration.json")
     if os.path.isfile(configuration_path):
         with open(configuration_path) as file:
-            return TransformerInverseDesignerTrainingConfiguration.from_saved_dict(
+            return TransformerInverseDesignerTrainingConfiguration.from_dict(
                 json.load(file)
             )
     candidates = (
@@ -48,7 +48,7 @@ def load_run_configuration(
             checkpoint = load_checkpoint_file(checkpoint_path, map_location="cpu")
             if "configuration" not in checkpoint:
                 raise ValueError(f"Missing configuration in {checkpoint_path}.")
-            return TransformerInverseDesignerTrainingConfiguration.from_saved_dict(
+            return TransformerInverseDesignerTrainingConfiguration.from_dict(
                 checkpoint["configuration"]
             )
     raise FileNotFoundError(
@@ -109,8 +109,7 @@ def build_model_from_state(
         fan_p_ratio=config.fan_p_ratio,
         rta_mean=torch.zeros(3),
         rta_std=torch.ones(3),
-        thickness_mean=0.0,
-        thickness_std=1.0,
+        num_thickness_frequencies=config.num_thickness_frequencies,
         t_min_um=config.t_min_um,
         t_max_um=config.t_max_um,
         max_seq_len=config.max_seq_len,

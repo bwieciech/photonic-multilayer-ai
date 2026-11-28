@@ -216,6 +216,7 @@ class TestFineTuningRuntime(unittest.TestCase):
             transformer_norm_style="pre",
             is_fanformer=True,
             fan_p_ratio=0.37,
+            num_thickness_frequencies=5,
             position_embedding_type="sinusoidal",
             num_encoder_blocks=2,
             encoder_num_heads=2,
@@ -224,8 +225,6 @@ class TestFineTuningRuntime(unittest.TestCase):
         model_state_dict = {
             "rta_mean": torch.zeros(3),
             "rta_std": torch.ones(3),
-            "thickness_mean": torch.tensor(0.25),
-            "thickness_std": torch.tensor(0.10),
         }
         checkpoint = {"model_state_dict": model_state_dict}
 
@@ -247,6 +246,7 @@ class TestFineTuningRuntime(unittest.TestCase):
             "transformer_norm_style": "pre",
             "is_fanformer": True,
             "fan_p_ratio": 0.37,
+            "num_thickness_frequencies": 5,
             "position_embedding_type": "sinusoidal",
             "num_encoder_blocks": 2,
             "encoder_num_heads": 2,

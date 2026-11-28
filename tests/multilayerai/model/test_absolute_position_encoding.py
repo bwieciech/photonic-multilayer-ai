@@ -177,8 +177,6 @@ class TestAbsolutePositionEncoding(unittest.TestCase):
             5,
             torch.zeros(3),
             torch.ones(3),
-            0.2,
-            0.1,
             0.01,
             0.5,
             max_seq_len=4,
@@ -205,13 +203,9 @@ class TestAbsolutePositionEncoding(unittest.TestCase):
         expected_spectrum = (spectrum - model.rta_mean) / (
             model.rta_std + model.normalization_epsilon
         ) + wavelengths
-        normalized_thicknesses = (thicknesses - model.thickness_mean) / (
-            model.thickness_std + model.normalization_epsilon
-        )
+        unit_thicknesses = (thicknesses - 0.01) / (0.5 - 0.01)
         expected_layers = (
-            model.material_embeddings(materials)
-            + layers[:3]
-            + model.thickness_encoder(normalized_thicknesses.unsqueeze(-1))
+            model.layer_embedding(materials, unit_thicknesses) + layers[:3]
         )
 
         # when

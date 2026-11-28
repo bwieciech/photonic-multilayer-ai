@@ -305,7 +305,6 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
             dataset_path, cache_data=False, dataset_type=DatasetType.TRAIN
         )
         rta_blocks: List[NDArray[float]] = []
-        thickness_blocks: List[NDArray[float]] = []
 
         with h5py.File(dataset_path, "r") as reader:
             training_group = reader[DatasetType.TRAIN.name]
@@ -314,18 +313,11 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
                     group_reader = training_group[num_layers_key][chunk_idx_key]
                     num_rows = group_reader.attrs["num_rows"]
                     rta_blocks.append(group_reader["RTA"][:num_rows])
-                    thicknesses = group_reader["structures_thicknesses"][:num_rows]
-                    finite_thicknesses = thicknesses[np.isfinite(thicknesses)]
-                    if finite_thicknesses.size > 0:
-                        thickness_blocks.append(finite_thicknesses.reshape(-1))
 
         rta_data = np.concatenate(rta_blocks, axis=0)
-        thickness_data = np.concatenate(thickness_blocks, axis=0)
         rta_flat = rta_data.reshape(-1, 3).astype(np.float64)
         expected_rta_mean = rta_flat.mean(axis=0)
         expected_rta_std = rta_flat.std(axis=0)
-        expected_thickness_mean = float(thickness_data.mean())
-        expected_thickness_std = float(thickness_data.std())
 
         # when
         stats = dataset.compute_normalization_stats()
@@ -337,8 +329,6 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
         np.testing.assert_allclose(
             stats.rta_std, expected_rta_std, rtol=1e-6, atol=1e-6
         )
-        self.assertAlmostEqual(stats.thickness_mean, expected_thickness_mean, places=6)
-        self.assertAlmostEqual(stats.thickness_std, expected_thickness_std, places=6)
 
     def test_compute_normalization_stats_raises_for_non_training_dataset(self):
         # given
@@ -349,6 +339,55 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
         # when & then
         with self.assertRaises(ValueError):
             _ = dataset.compute_normalization_stats()
+
+    def test_normalization_uses_only_finite_values_in_logical_training_rows(self):
+        # given
+        spectra = np.array(
+            [
+                [[0.5001, 0.25, np.nan], [np.nan, 0.25, np.inf]],
+                [[0.5002, np.nan, -np.inf], [0.5001, 0.25, np.nan]],
+                [[0.5003, 0.25, np.nan], [0.5004, np.nan, -np.inf]],
+            ],
+            dtype=np.float32,
+        )
+        reflectance = spectra[..., 0][np.isfinite(spectra[..., 0])].astype(np.float64)
+        for flattened in (False, True):
+            with (
+                self.subTest(flattened=flattened),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = os.path.join(directory, "targets.hdf5")
+                write_minimal_target_dataset(
+                    path, num_wavelengths=2, train_chunk_rows=[2, 1]
+                )
+                with h5py.File(path, "r+") as file:
+                    chunks = file["TRAIN/num_layers=None"]
+                    for index, rows in enumerate((spectra[:2], spectra[2:])):
+                        chunk = chunks[f"chunk_idx={index}"]
+                        storage = np.concatenate(
+                            (rows, np.ones((1, 2, 3), dtype=np.float32))
+                        )
+                        del chunk["RTA"]
+                        chunk["RTA"] = (
+                            storage.reshape(len(storage), 6) if flattened else storage
+                        )
+
+                # when
+                with RTADataset(
+                    path,
+                    cache_data=False,
+                    dataset_type=DatasetType.TRAIN,
+                    mode=RTADatasetMode.TARGETS,
+                ) as dataset:
+                    stats = dataset.compute_normalization_stats()
+
+                # then
+                np.testing.assert_allclose(
+                    stats.rta_mean, [reflectance.mean(), 0.25, 0.0], rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    stats.rta_std, [reflectance.std(), 1.0, 1.0], rtol=1e-7
+                )
 
     def test_compute_normalization_stats_raises_for_missing_training_split(self):
         # given
@@ -457,54 +496,6 @@ class TestRTADatasetTensorclassAndStats(unittest.TestCase):
             # when & then
             with self.assertRaises(RuntimeError):
                 _ = dataset.compute_normalization_stats()
-
-    def test_compute_normalization_stats_handles_no_finite_thicknesses(self):
-        # given
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = os.path.join(temp_dir, "dataset.hdf5")
-            shutil.copy(self._dataset_path(), temp_path)
-            with h5py.File(temp_path, "r+") as reader:
-                training_group = reader[DatasetType.TRAIN.name]
-                for num_layers_key in training_group:
-                    for chunk_idx_key in training_group[num_layers_key]:
-                        group_reader = training_group[num_layers_key][chunk_idx_key]
-                        thicknesses = group_reader["structures_thicknesses"]
-                        thicknesses[...] = np.inf
-
-            dataset = RTADataset(
-                temp_path, cache_data=False, dataset_type=DatasetType.TRAIN
-            )
-
-            # when
-            stats = dataset.compute_normalization_stats()
-
-            # then
-            self.assertEqual(stats.thickness_mean, 0.0)
-            self.assertEqual(stats.thickness_std, 1.0)
-
-    def test_compute_normalization_stats_handles_zero_thickness_std(self):
-        # given
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = os.path.join(temp_dir, "dataset.hdf5")
-            shutil.copy(self._dataset_path(), temp_path)
-            with h5py.File(temp_path, "r+") as reader:
-                training_group = reader[DatasetType.TRAIN.name]
-                for num_layers_key in training_group:
-                    for chunk_idx_key in training_group[num_layers_key]:
-                        group_reader = training_group[num_layers_key][chunk_idx_key]
-                        thicknesses = group_reader["structures_thicknesses"]
-                        thicknesses[...] = 0.5
-
-            dataset = RTADataset(
-                temp_path, cache_data=False, dataset_type=DatasetType.TRAIN
-            )
-
-            # when
-            stats = dataset.compute_normalization_stats()
-
-            # then
-            self.assertAlmostEqual(stats.thickness_mean, 0.5, places=6)
-            self.assertEqual(stats.thickness_std, 1.0)
 
     def test_compute_normalization_stats_supports_flattened_rta(self):
         # given

@@ -82,8 +82,6 @@ class TestTransformerActivations(unittest.TestCase):
             encoder_ff_hidden_dim=8,
             rta_mean=torch.zeros(3),
             rta_std=torch.ones(3),
-            thickness_mean=0.0,
-            thickness_std=1.0,
             t_min_um=0.01,
             t_max_um=0.5,
         )
@@ -98,6 +96,7 @@ class TestTransformerActivations(unittest.TestCase):
         for activation in (
             inverse.rta_encoder_blocks[0].feed_forward.activation,
             inverse.decoder_blocks[0]._feed_forward.activation,
+            inverse.layer_embedding.token_projection[1],
             inverse.material_output_head[1],
             inverse.thickness_output_head[1],
             inverse.value_head[1],

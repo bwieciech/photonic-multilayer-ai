@@ -147,8 +147,6 @@ def resume_source_run(
             return_value=NormalizationStats(
                 rta_mean=np.zeros(3, dtype=np.float32),
                 rta_std=np.ones(3, dtype=np.float32),
-                thickness_mean=0.0,
-                thickness_std=1.0,
             ),
         ),
         patch.object(

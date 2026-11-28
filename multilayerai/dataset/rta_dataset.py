@@ -63,8 +63,6 @@ def _require_ndim_at_least(ds: h5py.Dataset, ndim: int, context: str) -> None:
 class NormalizationStats(NamedTuple):
     rta_mean: NDArray[float]
     rta_std: NDArray[float]
-    thickness_mean: float
-    thickness_std: float
 
 
 class RTADatasetMode(Enum):
@@ -196,10 +194,6 @@ class RTADataset(Dataset):
         rta_sum_squared = None
         rta_count = None
 
-        thickness_sum = 0.0
-        thickness_sum_squared = 0.0
-        thickness_count = 0
-
         for num_layers_key in self._reader[dataset_key]:
             for chunk_idx_key in self._reader[dataset_key][num_layers_key]:
                 group_reader = self._reader[dataset_key][num_layers_key][chunk_idx_key]
@@ -240,14 +234,6 @@ class RTADataset(Dataset):
                     rta_sum_squared += (rta_flat**2).sum(axis=0)
                     rta_count += rta_finite_flat.sum(axis=0)
 
-                if "structures_thicknesses" in group_reader:
-                    thicknesses = group_reader["structures_thicknesses"][:num_rows]
-                    finite_thicknesses = thicknesses[np.isfinite(thicknesses)]
-                    if finite_thicknesses.size > 0:
-                        thickness_sum += float(finite_thicknesses.sum())
-                        thickness_sum_squared += float((finite_thicknesses**2).sum())
-                        thickness_count += int(finite_thicknesses.size)
-
         if rta_sum is None or rta_count is None:
             raise RuntimeError(f"No data found for split {dataset_key}.")
 
@@ -261,23 +247,9 @@ class RTADataset(Dataset):
         )  # To avoid tiny negative values from floating‑point error
         rta_std = np.where(rta_std == 0, 1.0, rta_std)
 
-        if thickness_count == 0:
-            thickness_mean = 0.0
-            thickness_std = 1.0
-        else:
-            thickness_mean = thickness_sum / thickness_count
-            thickness_var = (
-                thickness_sum_squared / thickness_count
-            ) - thickness_mean**2
-            thickness_std = np.sqrt(max(thickness_var, 0.0))
-            if thickness_std == 0:
-                thickness_std = 1.0
-
         return NormalizationStats(
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
         )
 
     @cached_property

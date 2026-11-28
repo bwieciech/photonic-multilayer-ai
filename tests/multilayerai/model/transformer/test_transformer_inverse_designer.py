@@ -26,8 +26,6 @@ class TestTransformerInverseDesignerBuffers(unittest.TestCase):
         num_wavelengths = 4
         rta_mean = np.array([0.2, 0.2, 0.2], dtype=np.float32)
         rta_std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
-        thickness_mean = 0.3
-        thickness_std = 0.1
         t_min_um = 0.01
         t_max_um = 0.5
 
@@ -46,8 +44,6 @@ class TestTransformerInverseDesignerBuffers(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )
@@ -56,15 +52,11 @@ class TestTransformerInverseDesignerBuffers(unittest.TestCase):
         state_dict_keys = model.state_dict().keys()
         self.assertIn("rta_mean", state_dict_keys)
         self.assertIn("rta_std", state_dict_keys)
-        self.assertIn("thickness_mean", state_dict_keys)
-        self.assertIn("thickness_std", state_dict_keys)
         self.assertIn("t_min_um", state_dict_keys)
         self.assertIn("t_max_um", state_dict_keys)
 
         self.assertEqual(model.rta_mean.dtype, torch.float32)
         self.assertEqual(model.rta_std.dtype, torch.float32)
-        self.assertEqual(model.thickness_mean.dtype, torch.float32)
-        self.assertEqual(model.thickness_std.dtype, torch.float32)
         self.assertEqual(model.t_min_um.dtype, torch.float32)
         self.assertEqual(model.t_max_um.dtype, torch.float32)
         self.assertEqual(tuple(model.rta_mean.shape), (3,))
@@ -72,37 +64,23 @@ class TestTransformerInverseDesignerBuffers(unittest.TestCase):
 
         self.assertFalse(model.rta_mean.requires_grad)
         self.assertFalse(model.rta_std.requires_grad)
-        self.assertFalse(model.thickness_mean.requires_grad)
-        self.assertFalse(model.thickness_std.requires_grad)
         self.assertFalse(model.t_min_um.requires_grad)
         self.assertFalse(model.t_max_um.requires_grad)
 
-        self.assertEqual(model.thickness_mean.dim(), 0)
-        self.assertEqual(model.thickness_std.dim(), 0)
         self.assertEqual(model.t_min_um.dim(), 0)
         self.assertEqual(model.t_max_um.dim(), 0)
 
         self.assertTrue(torch.allclose(model.rta_mean, torch.as_tensor(rta_mean)))
         self.assertTrue(torch.allclose(model.rta_std, torch.as_tensor(rta_std)))
         self.assertTrue(
-            torch.allclose(
-                model.thickness_mean, torch.tensor(thickness_mean, dtype=torch.float32)
-            )
-        )
-        self.assertTrue(
-            torch.allclose(
-                model.thickness_std, torch.tensor(thickness_std, dtype=torch.float32)
-            )
-        )
-        self.assertTrue(
             torch.allclose(model.t_min_um, torch.tensor(t_min_um, dtype=torch.float32))
         )
         self.assertTrue(
             torch.allclose(model.t_max_um, torch.tensor(t_max_um, dtype=torch.float32))
         )
-        self.assertIs(model.material_embeddings.weight, model.material_embeddings.W)
         self.assertEqual(
-            tuple(model.material_embeddings.weight.shape), (num_tokens, embedding_size)
+            tuple(model.layer_embedding.material_embeddings.weight.shape),
+            (num_tokens, embedding_size),
         )
 
 
@@ -120,8 +98,6 @@ class TestTransformerInverseDesignerBetaHead(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.zeros(3, dtype=np.float32)
         rta_std: np.ndarray = np.ones(3, dtype=np.float32)
-        thickness_mean: float = 0.2
-        thickness_std: float = 0.1
         t_min_um: float = 0.01
         t_max_um: float = 0.5
 
@@ -139,8 +115,6 @@ class TestTransformerInverseDesignerBetaHead(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )
@@ -325,8 +299,6 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.array([0.5, 0.5, 0.5], dtype=np.float32)
         rta_std: np.ndarray = np.array([0.25, 0.25, 0.25], dtype=np.float32)
-        thickness_mean: float = 0.2
-        thickness_std: float = 0.1
         t_min_um: float = 0.01
         t_max_um: float = 0.5
 
@@ -344,8 +316,6 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )
@@ -398,19 +368,36 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = model._normalize_rta_targets(torch.zeros((4,)))
 
-    def test_normalize_thicknesses_applies_stats(self) -> None:
+    def test_physical_thicknesses_map_to_the_closed_unit_interval(self) -> None:
         # given
         model = self._create_model()
-        thicknesses = torch.tensor([0.2, 0.3, 0.1], dtype=torch.float32)
+        thicknesses = torch.tensor([0.0, 0.01, 0.1325, 0.255, 0.5, 0.8])
 
         # when
         normalized = model._normalize_thicknesses(thicknesses)
 
         # then
-        expected = torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32)
-        self.assertTrue(torch.allclose(normalized, expected))
+        torch.testing.assert_close(
+            normalized, torch.tensor([0.0, 0.0, 0.25, 0.5, 1.0, 1.0])
+        )
 
-    def test_normalize_with_tiny_std_is_finite(self) -> None:
+    def test_half_precision_thickness_is_normalized_in_float32_before_encoding(
+        self,
+    ) -> None:
+        # given
+        model = self._create_model()
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                thicknesses = torch.tensor([[0.123, 0.257]], dtype=dtype)
+                expected = (thicknesses.float() - 0.01) / (0.5 - 0.01)
+
+                # when
+                normalized = model._normalize_thicknesses(thicknesses)
+
+                # then
+                torch.testing.assert_close(normalized, expected)
+
+    def test_normalize_rta_with_tiny_std_is_finite(self) -> None:
         # given
         num_tokens: int = 4
         embedding_size: int = 8
@@ -424,8 +411,6 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.array([0.5, 0.5, 0.5], dtype=np.float32)
         rta_std: np.ndarray = np.full((3,), 1e-12, dtype=np.float32)
-        thickness_mean: float = 0.2
-        thickness_std: float = 1e-12
         t_min_um: float = 0.01
         t_max_um: float = 0.5
         model = TransformerInverseDesigner(
@@ -442,21 +427,16 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )
         rta_targets = torch.full((2, num_wavelengths, 3), 0.5, dtype=torch.float32)
-        thicknesses = torch.tensor([0.2, 0.3, 0.1], dtype=torch.float32)
 
         # when
         normalized_rta = model._normalize_rta_targets(rta_targets)
-        normalized_thickness = model._normalize_thicknesses(thicknesses)
 
         # then
         self.assertTrue(torch.isfinite(normalized_rta).all())
-        self.assertTrue(torch.isfinite(normalized_thickness).all())
 
 
 class TestTransformerInverseDesignerForward(unittest.TestCase):
@@ -473,8 +453,6 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.zeros(3, dtype=np.float32)
         rta_std: np.ndarray = np.ones(3, dtype=np.float32)
-        thickness_mean: float = 0.25
-        thickness_std: float = 0.05
         t_min_um: float = 0.01
         t_max_um: float = 0.5
 
@@ -492,8 +470,6 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
         )
@@ -624,8 +600,6 @@ class TestTransformerInverseDesignerRtaContextEncoder(unittest.TestCase):
         num_wavelengths: int = 4
         rta_mean: np.ndarray = np.zeros(3, dtype=np.float32)
         rta_std: np.ndarray = np.ones(3, dtype=np.float32)
-        thickness_mean: float = 0.25
-        thickness_std: float = 0.05
         t_min_um: float = 0.01
         t_max_um: float = 0.5
 
@@ -643,8 +617,6 @@ class TestTransformerInverseDesignerRtaContextEncoder(unittest.TestCase):
             is_fanformer=False,
             rta_mean=rta_mean,
             rta_std=rta_std,
-            thickness_mean=thickness_mean,
-            thickness_std=thickness_std,
             t_min_um=t_min_um,
             t_max_um=t_max_um,
             num_encoder_blocks=num_encoder_blocks,
@@ -832,8 +804,6 @@ class DummyTransformerInverseDesigner(TransformerInverseDesigner):
             is_fanformer=False,
             rta_mean=np.zeros(3, dtype=np.float32),
             rta_std=np.ones(3, dtype=np.float32),
-            thickness_mean=0.25,
-            thickness_std=0.05,
             t_min_um=0.01,
             t_max_um=0.5,
         )
@@ -918,8 +888,6 @@ class ThicknessDependentEosDummyTransformerInverseDesigner(TransformerInverseDes
             is_fanformer=False,
             rta_mean=np.zeros(3, dtype=np.float32),
             rta_std=np.ones(3, dtype=np.float32),
-            thickness_mean=0.25,
-            thickness_std=0.05,
             t_min_um=0.01,
             t_max_um=0.5,
         )
@@ -1000,8 +968,6 @@ class TestTransformerInverseDesignerDecode(unittest.TestCase):
             is_fanformer=False,
             rta_mean=np.zeros(3, dtype=np.float32),
             rta_std=np.ones(3, dtype=np.float32),
-            thickness_mean=0.0,
-            thickness_std=1.0,
             t_min_um=0.01,
             t_max_um=0.5,
         )

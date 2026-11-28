@@ -11,7 +11,7 @@
   "wavelength_points": 111,
   "num_training_structures": 1048576,
   "num_validation_structures": 262144,
-  "closest_neighbor_threshold": 0.995,
   "num_test_structures": 262144,
+  "closest_neighbor_threshold": 0.995,
   "random_seed": 123
 }

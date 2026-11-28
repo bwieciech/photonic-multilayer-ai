@@ -312,6 +312,45 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
         self.assertIn("model_state_dict", str(context.exception))
 
+    def test_checkpoint_normalization_requires_both_three_channel_vectors(self) -> None:
+        # given
+        vectors = {
+            "rta_mean": torch.tensor(
+                [0.1, 0.2, 0.3], dtype=torch.float64, requires_grad=True
+            ),
+            "rta_std": torch.tensor(
+                [0.4, 0.5, 0.6], dtype=torch.float64, requires_grad=True
+            ),
+        }
+
+        # when
+        mean, deviation = extract_checkpoint_normalization_stats_or_raise(
+            {
+                "model_state_dict": {
+                    f"module.{key}": value for key, value in vectors.items()
+                }
+            }
+        )
+
+        # then
+        for actual, key in ((mean, "rta_mean"), (deviation, "rta_std")):
+            torch.testing.assert_close(actual, vectors[key].detach().float())
+            self.assertFalse(actual.requires_grad)
+            remaining = {
+                name: vector for name, vector in vectors.items() if name != key
+            }
+            for invalid in (
+                remaining,
+                dict(vectors, **{key: vectors[key].reshape(1, 3)}),
+            ):
+                with (
+                    self.subTest(key=key, shape=key in invalid),
+                    self.assertRaisesRegex(ValueError, key),
+                ):
+                    extract_checkpoint_normalization_stats_or_raise(
+                        {"model_state_dict": invalid}
+                    )
+
     def test_normalize_state_dict_keys_raises_on_mixed_prefix_collision(self) -> None:
         # given
         state_dict = {
@@ -390,8 +429,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             "model_state_dict": {
                 "rta_mean": torch.ones((2,), dtype=torch.float32),
                 "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
             }
         }
 
@@ -408,8 +445,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             "model_state_dict": {
                 "rta_mean": torch.ones((3,), dtype=torch.float32),
                 "rta_std": torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
             }
         }
 
@@ -426,8 +461,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             "model_state_dict": {
                 "rta_mean": torch.ones((3,), dtype=torch.float32),
                 "rta_std": torch.ones((2,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
             }
         }
 
@@ -444,8 +477,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             "model_state_dict": {
                 "rta_mean": torch.tensor([1.0, float("nan"), 1.0], dtype=torch.float32),
                 "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
             }
         }
 
@@ -462,8 +493,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             "model_state_dict": {
                 "rta_mean": torch.ones((3,), dtype=torch.float32),
                 "rta_std": torch.tensor([1.0, float("inf"), 1.0], dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
             }
         }
 
@@ -471,78 +500,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
         self.assertIn("rta_std", str(context.exception))
-
-    def test_extract_checkpoint_normalization_stats_raises_on_non_positive_thickness_std(
-        self,
-    ) -> None:
-        # given
-        checkpoint = {
-            "model_state_dict": {
-                "rta_mean": torch.ones((3,), dtype=torch.float32),
-                "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.tensor(0.0, dtype=torch.float32),
-            }
-        }
-
-        # when / then
-        with self.assertRaises(ValueError) as context:
-            _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
-        self.assertIn("thickness_std", str(context.exception))
-
-    def test_extract_checkpoint_normalization_stats_raises_on_non_scalar_thickness_mean(
-        self,
-    ) -> None:
-        # given
-        checkpoint = {
-            "model_state_dict": {
-                "rta_mean": torch.ones((3,), dtype=torch.float32),
-                "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.ones((2,), dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
-            }
-        }
-
-        # when / then
-        with self.assertRaises(ValueError) as context:
-            _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
-        self.assertIn("thickness_mean", str(context.exception))
-
-    def test_extract_checkpoint_normalization_stats_raises_on_non_scalar_thickness_std(
-        self,
-    ) -> None:
-        # given
-        checkpoint = {
-            "model_state_dict": {
-                "rta_mean": torch.ones((3,), dtype=torch.float32),
-                "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                "thickness_std": torch.ones((2,), dtype=torch.float32),
-            }
-        }
-
-        # when / then
-        with self.assertRaises(ValueError) as context:
-            _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
-        self.assertIn("thickness_std", str(context.exception))
-
-    def test_extract_checkpoint_normalization_stats_raises_on_non_finite_thickness_mean(
-        self,
-    ) -> None:
-        # given
-        checkpoint = {
-            "model_state_dict": {
-                "rta_mean": torch.ones((3,), dtype=torch.float32),
-                "rta_std": torch.ones((3,), dtype=torch.float32),
-                "thickness_mean": torch.tensor(float("nan"), dtype=torch.float32),
-                "thickness_std": torch.tensor(1.0, dtype=torch.float32),
-            }
-        }
-
-        # when / then
-        with self.assertRaises(ValueError) as context:
-            _ = extract_checkpoint_normalization_stats_or_raise(checkpoint)
-        self.assertIn("thickness_mean", str(context.exception))
 
     def test_train_model_raises_when_resume_and_load_dirs_are_both_set(self) -> None:
         # given
@@ -1202,8 +1159,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                 return_value=NormalizationStats(
                     rta_mean=np.zeros(3, dtype=np.float32),
                     rta_std=np.ones(3, dtype=np.float32),
-                    thickness_mean=0.0,
-                    thickness_std=1.0,
                 ),
             ),
             patch.object(
@@ -1312,8 +1267,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -1427,8 +1380,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -1665,8 +1616,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -1854,8 +1803,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2041,8 +1988,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2210,8 +2155,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2387,8 +2330,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2550,8 +2491,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2716,8 +2655,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -2871,8 +2808,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -3024,8 +2959,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -3183,8 +3116,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -3340,8 +3271,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -3438,8 +3367,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     return_value=NormalizationStats(
                         rta_mean=np.zeros(3, dtype=np.float32),
                         rta_std=np.ones(3, dtype=np.float32),
-                        thickness_mean=0.0,
-                        thickness_std=1.0,
                     ),
                 ),
                 patch.object(
@@ -3497,8 +3424,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
                     "epoch": 0,
@@ -3686,8 +3611,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "module.rta_mean": torch.zeros(3, dtype=torch.float32),
                         "module.rta_std": torch.ones(3, dtype=torch.float32),
-                        "module.thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "module.thickness_std": torch.tensor(1.0, dtype=torch.float32),
                         "module.dummy_weight": torch.tensor([3.0], dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
@@ -3755,8 +3678,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
             loaded_keys = set(DummyModel.loaded_state_dict.keys())  # type: ignore[union-attr]
             self.assertIn("rta_mean", loaded_keys)
             self.assertIn("rta_std", loaded_keys)
-            self.assertIn("thickness_mean", loaded_keys)
-            self.assertIn("thickness_std", loaded_keys)
             self.assertIn("dummy_weight", loaded_keys)
             self.assertNotIn("module.dummy_weight", loaded_keys)
             self.assertFalse(any(key.startswith("module.") for key in loaded_keys))
@@ -3852,6 +3773,7 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                 decoder_ff_hidden_dim=128,
                 decoder_num_heads=8,
                 num_decoder_blocks=2,
+                num_thickness_frequencies=3,
                 max_seq_len=64,
                 activation="relu",
                 use_layer_norm=True,
@@ -3869,8 +3791,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                 "model_state_dict": {
                     "rta_mean": torch.tensor([11.0, 12.0, 13.0], dtype=torch.float32),
                     "rta_std": torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32),
-                    "thickness_mean": torch.tensor(5.0, dtype=torch.float32),
-                    "thickness_std": torch.tensor(6.0, dtype=torch.float32),
                     "dummy": torch.tensor([1.0], dtype=torch.float32),
                 },
                 "wrapper_state_dict": {"optimizer": {"state": {}, "param_groups": []}},
@@ -3965,6 +3885,7 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                 DummyModel.init_kwargs["embedding_size"],
                 checkpoint_config.embedding_size,
             )
+            self.assertEqual(DummyModel.init_kwargs["num_thickness_frequencies"], 3)
             self.assertEqual(
                 DummyModel.init_kwargs["decoder_ff_hidden_dim"],
                 checkpoint_config.decoder_ff_hidden_dim,
@@ -4004,8 +3925,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32),
                 )
             )
-            self.assertAlmostEqual(float(DummyModel.init_kwargs["thickness_mean"]), 5.0)
-            self.assertAlmostEqual(float(DummyModel.init_kwargs["thickness_std"]), 6.0)
 
             wrapper_config = captured_wrapper_config["config"]
             self.assertEqual(
@@ -4086,8 +4005,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
                     "epoch": 0,
@@ -4153,8 +4070,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                         "t_min_um": torch.tensor(0.02, dtype=torch.float32),
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
                     "epoch": 0,
@@ -4218,8 +4133,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
                     "epoch": 0,
@@ -4331,8 +4244,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "epoch": 0,
                     "global_step": 0,
@@ -4455,8 +4366,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                 "model_state_dict": {
                     "rta_mean": torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
                     "rta_std": torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
-                    "thickness_mean": torch.tensor(0.4, dtype=torch.float32),
-                    "thickness_std": torch.tensor(0.2, dtype=torch.float32),
                 },
                 "wrapper_state_dict": {"optimizer": {"state": {}, "param_groups": []}},
                 "optimizer_state_dict": {"state": {}, "param_groups": []},
@@ -4642,8 +4551,6 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
                     "model_state_dict": {
                         "rta_mean": torch.zeros(3, dtype=torch.float32),
                         "rta_std": torch.ones(3, dtype=torch.float32),
-                        "thickness_mean": torch.tensor(0.0, dtype=torch.float32),
-                        "thickness_std": torch.tensor(1.0, dtype=torch.float32),
                     },
                     "configuration": checkpoint_config.__dict__,
                     "epoch": 0,

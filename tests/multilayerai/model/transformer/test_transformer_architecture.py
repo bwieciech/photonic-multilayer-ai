@@ -205,8 +205,6 @@ class TestInverseArchitecture(unittest.TestCase):
             fan_p_ratio=0.375,
             rta_mean=torch.zeros(3, dtype=torch.float64),
             rta_std=torch.ones(3, dtype=torch.float64),
-            thickness_mean=0,
-            thickness_std=1,
             t_min_um=np.float64(0.02),
             t_max_um=np.float64(0.48),
         )
@@ -220,8 +218,10 @@ class TestInverseArchitecture(unittest.TestCase):
         # then
         self.assertEqual(model.transformer_norm_style, "pre")
         self.assertEqual(model.max_seq_len, 32)
+        width = self.settings["embedding_size"]
         self.assertEqual(
-            tuple(model.thickness_encoder.W.shape), (1, self.settings["embedding_size"])
+            tuple(model.layer_embedding.token_projection[0].W.shape),
+            (2 * width + 17, width),
         )
         for name in (
             "embedding_size",
@@ -254,8 +254,6 @@ class TestInverseArchitecture(unittest.TestCase):
         for name in (
             "rta_mean",
             "rta_std",
-            "thickness_mean",
-            "thickness_std",
             "t_min_um",
             "t_max_um",
         ):

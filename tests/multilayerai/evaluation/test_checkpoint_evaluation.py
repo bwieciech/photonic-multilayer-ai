@@ -41,6 +41,7 @@ def build_configuration_payload(refractive_indices_dir: str) -> dict:
         "eval_batch_size": 4,
         "num_epochs": 1,
         "embedding_size": 16,
+        "num_thickness_frequencies": 3,
         "position_embedding_type": "sinusoidal",
         "decoder_ff_hidden_dim": 32,
         "decoder_num_heads": 2,
@@ -103,8 +104,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
             fan_p_ratio=config.fan_p_ratio,
             rta_mean=torch.tensor([0.4, 0.2, 0.4]),
             rta_std=torch.tensor([0.3, 0.3, 0.3]),
-            thickness_mean=0.25,
-            thickness_std=0.14,
+            num_thickness_frequencies=config.num_thickness_frequencies,
             t_min_um=config.t_min_um,
             t_max_um=config.t_max_um,
             max_seq_len=config.max_seq_len,
@@ -124,7 +124,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
         self.assertEqual(config.training_method, "ppo")
         self.assertEqual(config.embedding_size, 16)
         self.assertEqual(config.max_eval_batches, 2)
-        self.assertEqual(config.activation, "relu")
+        self.assertEqual(config.activation, "gelu")
         self.assertEqual(config.position_embedding_type, "sinusoidal")
 
     def test_build_model_rejects_a_changed_material_vocabulary(self):
@@ -157,7 +157,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
         )
         loaded = load_run_configuration(self._run_dir)
         self.assertEqual(loaded.embedding_size, 16)
-        self.assertEqual(loaded.activation, "relu")
+        self.assertEqual(loaded.activation, "gelu")
         self.assertEqual(loaded.position_embedding_type, "sinusoidal")
 
     def test_best_checkpoint_precedes_latest_and_reads_its_configuration_on_cpu(
@@ -227,6 +227,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
             build_configuration_payload(self._refractive_indices_tmp.name),
             is_fanformer=True,
             fan_p_ratio=0.375,
+            activation="tanh",
             position_embedding_type="rope",
         )
         with open(os.path.join(self._run_dir, "configuration.json"), "w") as file:
@@ -240,8 +241,16 @@ class TestCheckpointEvaluation(unittest.TestCase):
             )
         config = load_run_configuration(self._run_dir)
         target = torch.as_tensor(self._dataset[0].target_rta).unsqueeze(0)
-        prefix = torch.tensor([[self._dataset.start_of_structure_idx]])
-        thickness = torch.zeros_like(prefix, dtype=torch.float32)
+        prefix = torch.tensor(
+            [
+                [
+                    self._dataset.start_of_structure_idx,
+                    self._dataset.materials_to_indices["Air"],
+                    self._dataset.materials_to_indices["Si"],
+                ]
+            ]
+        )
+        thickness = torch.tensor([[0.0, 0.0, 0.23]])
 
         # when
         rebuilt = build_model_from_checkpoint(
@@ -329,7 +338,7 @@ class TestCheckpointEvaluation(unittest.TestCase):
 
         # then: buffers come from the checkpoint, not the zeros/ones placeholders
         torch.testing.assert_close(rebuilt.rta_mean, torch.tensor([0.4, 0.2, 0.4]))
-        torch.testing.assert_close(rebuilt.thickness_std, torch.tensor(0.14))
+        torch.testing.assert_close(rebuilt.rta_std, torch.tensor([0.3, 0.3, 0.3]))
 
     def test_build_model_from_checkpoint_rejects_arbitrary_pickled_objects(self):
         # given

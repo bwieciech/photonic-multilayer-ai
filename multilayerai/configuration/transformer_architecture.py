@@ -4,6 +4,16 @@ from typing import Literal, Optional
 TransformerNormStyle = Literal["post", "pre"]
 PositionEmbeddingType = Literal["rope", "learned_absolute", "sinusoidal"]
 DEFAULT_FAN_P_RATIO = 0.25
+DEFAULT_NUM_THICKNESS_FREQUENCIES = 8
+
+
+def validate_num_thickness_frequencies(num_thickness_frequencies: int) -> None:
+    # The largest angular frequency, 2*pi*2**(K-1), must fit in float32.
+    if (
+        type(num_thickness_frequencies) is not int
+        or not 1 <= num_thickness_frequencies <= 126
+    ):
+        raise ValueError("num_thickness_frequencies must be an integer from 1 to 126.")
 
 
 def validate_position_embedding_type(position_embedding_type: str) -> None:

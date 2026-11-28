@@ -664,14 +664,14 @@ def apply_load_checkpoint_overrides(
 
 def extract_checkpoint_normalization_stats_or_raise(
     checkpoint: Mapping[str, Any],
-) -> Tuple[torch.Tensor, torch.Tensor, float, float]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     model_state_dict = checkpoint.get("model_state_dict")
     if not isinstance(model_state_dict, Mapping):
         raise ValueError(
             "Invalid checkpoint format: model_state_dict is missing or not a mapping."
         )
     normalized_model_state_dict = _normalize_state_dict_keys(model_state_dict)
-    required_keys = ("rta_mean", "rta_std", "thickness_mean", "thickness_std")
+    required_keys = ("rta_mean", "rta_std")
     missing_keys = [
         key for key in required_keys if key not in normalized_model_state_dict
     ]
@@ -705,36 +705,7 @@ def extract_checkpoint_normalization_stats_or_raise(
     if not bool((rta_std > 0).all()):
         raise ValueError("Invalid checkpoint: rta_std must be strictly positive.")
 
-    thickness_mean_tensor = (
-        torch.as_tensor(
-            normalized_model_state_dict["thickness_mean"], dtype=torch.float32
-        )
-        .detach()
-        .cpu()
-    )
-    thickness_std_tensor = (
-        torch.as_tensor(
-            normalized_model_state_dict["thickness_std"], dtype=torch.float32
-        )
-        .detach()
-        .cpu()
-    )
-    if int(thickness_mean_tensor.numel()) != 1:
-        raise ValueError("Invalid checkpoint: thickness_mean must be a scalar.")
-    if int(thickness_std_tensor.numel()) != 1:
-        raise ValueError("Invalid checkpoint: thickness_std must be a scalar.")
-    thickness_mean = float(thickness_mean_tensor.item())
-    thickness_std = float(thickness_std_tensor.item())
-    if not math.isfinite(thickness_mean):
-        raise ValueError("Invalid checkpoint: thickness_mean is non-finite.")
-    if not math.isfinite(thickness_std) or thickness_std <= 0:
-        raise ValueError("Invalid checkpoint: thickness_std must be finite and > 0.")
-    return (
-        rta_mean,
-        rta_std,
-        thickness_mean,
-        thickness_std,
-    )
+    return rta_mean, rta_std
 
 
 def log_epoch_outputs(
@@ -857,10 +828,8 @@ def train_model(
                 "Use load_checkpoint_dir to initialize a new training run from its weights."
             )
         checkpoint_configuration = extract_checkpoint_configuration_or_raise(checkpoint)
-        checkpoint_config = (
-            TransformerInverseDesignerTrainingConfiguration.from_saved_dict(
-                checkpoint_configuration
-            )
+        checkpoint_config = TransformerInverseDesignerTrainingConfiguration.from_dict(
+            checkpoint_configuration
         )
         assert_required_config_fields_present(checkpoint_config)
         config, resume_overrides = apply_resume_overrides(
@@ -876,10 +845,8 @@ def train_model(
         load_checkpoint_dir = str(config.load_checkpoint_dir)
         checkpoint = load_checkpoint(load_checkpoint_dir, device=device)
         checkpoint_configuration = extract_checkpoint_configuration_or_raise(checkpoint)
-        checkpoint_config = (
-            TransformerInverseDesignerTrainingConfiguration.from_saved_dict(
-                checkpoint_configuration
-            )
+        checkpoint_config = TransformerInverseDesignerTrainingConfiguration.from_dict(
+            checkpoint_configuration
         )
         assert_required_config_fields_present(checkpoint_config)
         config, load_checkpoint_overrides = apply_load_checkpoint_overrides(
@@ -985,15 +952,11 @@ def train_model(
 
     if is_loading_checkpoint:
         assert checkpoint is not None
-        rta_mean, rta_std, thickness_mean, thickness_std = (
-            extract_checkpoint_normalization_stats_or_raise(checkpoint)
-        )
+        rta_mean, rta_std = extract_checkpoint_normalization_stats_or_raise(checkpoint)
     else:
         stats = train_dataset.compute_normalization_stats()
         rta_mean = stats.rta_mean
         rta_std = stats.rta_std
-        thickness_mean = stats.thickness_mean
-        thickness_std = stats.thickness_std
 
     refractive_indices_by_alias = (
         RefractiveIndexInfoCsvParser.build_refractive_index_map(
@@ -1018,8 +981,7 @@ def train_model(
         fan_p_ratio=config.fan_p_ratio,
         rta_mean=rta_mean,
         rta_std=rta_std,
-        thickness_mean=thickness_mean,
-        thickness_std=thickness_std,
+        num_thickness_frequencies=config.num_thickness_frequencies,
         t_min_um=config.t_min_um,
         t_max_um=config.t_max_um,
         max_seq_len=config.max_seq_len,

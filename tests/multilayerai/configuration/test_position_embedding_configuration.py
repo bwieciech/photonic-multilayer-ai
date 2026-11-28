@@ -16,10 +16,15 @@ class TestPositionEmbeddingConfiguration(unittest.TestCase):
         self,
     ) -> None:
         # given
-        for config_type, extra in (
-            (TransformerRTAPredictorTrainingConfiguration, {}),
+        for config_type, read_saved, extra in (
+            (
+                TransformerRTAPredictorTrainingConfiguration,
+                TransformerRTAPredictorTrainingConfiguration.from_saved_dict,
+                {},
+            ),
             (
                 TransformerInverseDesignerTrainingConfiguration,
+                TransformerInverseDesignerTrainingConfiguration.from_dict,
                 {"refractive_indices_dir": "indices"},
             ),
         ):
@@ -41,9 +46,7 @@ class TestPositionEmbeddingConfiguration(unittest.TestCase):
                     )
                     saved = json.loads(json.dumps(asdict(configuration)))
                     self.assertEqual(saved["position_embedding_type"], mode)
-                    self.assertEqual(
-                        config_type.from_saved_dict(saved).position_embedding_type, mode
-                    )
+                    self.assertEqual(read_saved(saved).position_embedding_type, mode)
 
     def test_each_model_rejects_unknown_and_null_encodings(self) -> None:
         # given

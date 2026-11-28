@@ -85,8 +85,6 @@ class TestEvaluationIntegration(unittest.TestCase):
             is_fanformer=True,
             rta_mean=torch.tensor([0.4, 0.2, 0.4]),
             rta_std=torch.tensor([0.3, 0.3, 0.3]),
-            thickness_mean=0.25,
-            thickness_std=0.14,
             t_min_um=0.01,
             t_max_um=0.5,
             max_seq_len=8,

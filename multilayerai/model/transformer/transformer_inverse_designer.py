@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from multilayerai.activation import DEFAULT_ACTIVATION, get_activation_instance
 from multilayerai.configuration.transformer_architecture import (
     DEFAULT_FAN_P_RATIO,
+    DEFAULT_NUM_THICKNESS_FREQUENCIES,
     PositionEmbeddingType,
     TransformerNormStyle,
     resolve_transformer_norm_style,
@@ -19,7 +20,8 @@ from multilayerai.model.abstract_inverse_designer import (
     InverseDesignerDecodeOutput,
     InverseDesignerStepOutput,
 )
-from multilayerai.model.layers import Linear, Embedding
+from multilayerai.model.layers import Linear
+from multilayerai.model.layers.layer_token_embedding import LayerTokenEmbedding
 from multilayerai.model.layers.positional_encoding import (
     build_absolute_position_encoding,
 )
@@ -71,8 +73,6 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         num_wavelengths: int,
         rta_mean: Union[Tensor, NDArray[Any]],
         rta_std: Union[Tensor, NDArray[Any]],
-        thickness_mean: Union[Tensor, float],
-        thickness_std: Union[Tensor, float],
         t_min_um: float,
         t_max_um: float,
         max_seq_len: int = 32,
@@ -85,6 +85,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         is_fanformer: bool = False,
         fan_p_ratio: float = DEFAULT_FAN_P_RATIO,
         position_embedding_type: PositionEmbeddingType = "rope",
+        num_thickness_frequencies: int = DEFAULT_NUM_THICKNESS_FREQUENCIES,
     ) -> None:
         super().__init__()
 
@@ -103,14 +104,12 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         )
         self.register_buffer("rta_mean", torch.as_tensor(rta_mean, dtype=torch.float32))
         self.register_buffer("rta_std", torch.as_tensor(rta_std, dtype=torch.float32))
-        self.register_buffer(
-            "thickness_mean", torch.as_tensor(thickness_mean, dtype=torch.float32)
-        )
-        self.register_buffer(
-            "thickness_std", torch.as_tensor(thickness_std, dtype=torch.float32)
-        )
         self.register_buffer("t_min_um", torch.as_tensor(t_min_um, dtype=torch.float32))
         self.register_buffer("t_max_um", torch.as_tensor(t_max_um, dtype=torch.float32))
+        if not 0.0 < float(self.t_max_um - self.t_min_um) < math.inf:
+            raise ValueError(
+                "The thickness bounds must define a finite, positive range."
+            )
         self.mu_minimum_epsilon: float = 1e-6
         self.kappa_floor: float = 1e-3
         self.kappa_maximum: float = math.exp(10.0)
@@ -155,8 +154,16 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                 ]
             )
 
-        self.material_embeddings = Embedding(num_tokens, embedding_size)
-        self.thickness_encoder = Linear(1, embedding_size)
+        self.layer_embedding = LayerTokenEmbedding(
+            num_tokens=num_tokens,
+            embedding_size=embedding_size,
+            num_thickness_frequencies=num_thickness_frequencies,
+            activation=activation,
+            padding_idx=padding_token_idx,
+            start_of_structure_idx=start_of_structure_token_idx,
+            end_of_structure_idx=end_of_structure_idx,
+            air_material_idx=air_material_idx,
+        )
         self.positional_encoder = (
             build_absolute_position_encoding(
                 position_embedding_type, max_seq_len, embedding_size
@@ -212,12 +219,11 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         context = self._encode_rta_context(normalized_rta_targets)
         batch_size, seq_len = current_materials.shape
 
-        material_embeddings = self.material_embeddings(current_materials)
-        normalized_thicknesses = self._normalize_thicknesses(current_thicknesses)
-        thickness_encoding = self.thickness_encoder(
-            normalized_thicknesses.unsqueeze(-1).float()
+        x = self.positional_encoder(
+            self.layer_embedding(
+                current_materials, self._normalize_thicknesses(current_thicknesses)
+            )
         )
-        x = self.positional_encoder(material_embeddings) + thickness_encoding
 
         padding_attn_mask = self._create_padding_mask(current_materials)
         for decoder_block in self.decoder_blocks:
@@ -851,9 +857,10 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         raise ValueError(f"Invalid RTA shape: {rta_targets.shape}")
 
     def _normalize_thicknesses(self, thicknesses: Tensor) -> Tensor:
-        return (thicknesses - self.thickness_mean) / (
-            self.thickness_std + self.normalization_epsilon
-        )
+        dtype = torch.promote_types(thicknesses.dtype, torch.float32)
+        minimum = self.t_min_um.to(dtype)
+        span = self.t_max_um.to(dtype) - minimum
+        return ((thicknesses.to(dtype) - minimum) / span).clamp(0.0, 1.0)
 
     def _map_thickness_head_outputs(
         self, thickness_raw: Tensor

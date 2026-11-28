@@ -410,26 +410,22 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             | (target_materials == self._start_of_structure_idx)
             | (target_materials == self._end_of_structure_idx)
         )
+        # Semi-infinite media in the dataset carry a zero thickness placeholder.
         current_thicknesses = torch.where(
-            current_is_special, boundary_thickness, current_thicknesses
+            current_is_special
+            | (current_materials == self._air_material_idx)
+            | (current_thicknesses <= 0)
+            | ~current_thicknesses.isfinite(),
+            boundary_thickness,
+            current_thicknesses,
         )
         target_thicknesses = torch.where(
             target_is_special, boundary_thickness, target_thicknesses
-        )
-        current_thicknesses = torch.where(
-            current_materials == self._air_material_idx,
-            boundary_thickness,
-            current_thicknesses,
         )
         target_thicknesses = torch.where(
             target_materials == self._air_material_idx,
             boundary_thickness,
             target_thicknesses,
-        )
-        current_thicknesses = torch.where(
-            target_materials == self._end_of_structure_idx,
-            boundary_thickness,
-            current_thicknesses,
         )
         next_tokens = torch.full_like(target_materials, self._padding_idx)
         next_tokens[:, :-1] = target_materials[:, 1:]

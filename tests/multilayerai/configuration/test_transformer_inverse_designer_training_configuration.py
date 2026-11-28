@@ -7,6 +7,33 @@ from multilayerai.configuration.transformer_inverse_designer_training_configurat
 
 
 class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
+    def test_thickness_frequency_count_defaults_to_eight_and_round_trips(self) -> None:
+        # given
+        settings = dict(
+            dataset_path="data.hdf5",
+            refractive_indices_dir="indices",
+            output_path="runs",
+        )
+        config_type = TransformerInverseDesignerTrainingConfiguration
+
+        # when / then
+        self.assertEqual(config_type.from_dict(settings).num_thickness_frequencies, 8)
+        for count in (1, 3, 8, 126):
+            with self.subTest(count=count):
+                configuration = config_type(**settings, num_thickness_frequencies=count)
+                self.assertEqual(
+                    config_type.from_dict(
+                        asdict(configuration)
+                    ).num_thickness_frequencies,
+                    count,
+                )
+        for invalid in (0, -1, 127, 2.5, True, None):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "num_thickness_frequencies"),
+            ):
+                config_type(**settings, num_thickness_frequencies=invalid)
+
     def test_test_evaluation_requires_an_explicit_boolean(self) -> None:
         # given
         settings = dict(
@@ -25,7 +52,7 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
                     dict(settings, evaluate_test_on_finish=value)
                 )
 
-    def test_new_and_legacy_settings_use_their_original_activation_defaults(
+    def test_activation_defaults_to_gelu_and_accepts_explicit_settings(
         self,
     ) -> None:
         # given
@@ -38,14 +65,14 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
 
         # when / then
         self.assertEqual(config.from_dict(settings).activation, "gelu")
-        self.assertEqual(config.from_saved_dict(settings).activation, "relu")
         for name in ("gelu", "relu", "sigmoid", "tanh"):
             with self.subTest(activation=name):
                 explicit = dict(settings, activation=name)
                 self.assertEqual(config.from_dict(explicit).activation, name)
-                self.assertEqual(config.from_saved_dict(explicit).activation, name)
 
-    def test_saved_config_ignores_retired_logging_fields_and_rejects_typos(self) -> None:
+    def test_saved_config_ignores_retired_logging_fields_and_rejects_typos(
+        self,
+    ) -> None:
         settings = {
             "dataset_path": "dataset.hdf5",
             "refractive_indices_dir": "indices",
@@ -113,6 +140,10 @@ class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
             ("max_grad_norm", 0.0),
             ("checkpoint_interval_epochs", 0.0),
             ("sft_thickness_loss_weight", -0.1),
+            ("reward_mode", "unknown"),
+            ("reward_shape_weight", -0.1),
+            ("reward_l1_weight", -0.1),
+            ("reward_band_weight", -0.1),
             ("transformer_norm_style", "unknown"),
             ("tmm_backend", "unsupported"),
         ]
