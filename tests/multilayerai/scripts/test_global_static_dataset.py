@@ -152,17 +152,17 @@ class TestGlobalStaticDataset(unittest.TestCase):
             max_chunk_size=2,
             layer_counts_by_split=quotas,
         )
-        visited = set()
+        simulated_layers = []
         proposed = 0
 
         def simulate(config, materials, ids, aliases, wavelengths, layer, size, rng):
             nonlocal proposed
             identifiers = np.arange(proposed + 1, proposed + 1 + size)
             proposed += size
-            first_in_layer = layer not in visited
+            first_in_layer = layer not in simulated_layers
+            simulated_layers.append(layer)
             if first_in_layer:
                 identifiers[0] = 0
-                visited.add(layer)
             digits = (identifiers[:, None] // np.array([1, 3, 9])) % 3
             spectra = np.eye(3)[digits]
             if first_in_layer and layer == 2:
@@ -179,6 +179,7 @@ class TestGlobalStaticDataset(unittest.TestCase):
             )
 
         # then
+        self.assertEqual(simulated_layers, [1, 1, 1, 2, 2, 2])
         all_rows = []
         all_identifiers = []
         with h5py.File(Path(directory.name) / "dataset.hdf5") as file:

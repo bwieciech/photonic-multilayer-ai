@@ -3,7 +3,6 @@ from contextlib import closing, nullcontext
 import glob
 import json
 import os.path
-from collections import Counter
 from dataclasses import asdict
 from functools import partial
 from typing import Callable, Dict, Collection, Tuple, List
@@ -261,17 +260,13 @@ def fill_split_quotas(
     layer_rng: np.random.Generator,
     simulate: Callable[[int, int], Tuple[NDArray[int], NDArray[float], NDArray[float]]],
 ) -> None:
-    accepted = Counter()
-    attempted = Counter()
-    stalled = Counter()
-    active_layers = list(labels)
-    while active_layers:
-        layer_rng.shuffle(active_layers)
-        for layer in active_layers:
-            remaining = len(labels[layer]) - accepted[layer]
-            size = min(remaining, writer.chunk_size)
+    # Let shallow stacks claim their spectra before deeper stacks can reproduce them.
+    for layer, split_labels in sorted(labels.items()):
+        accepted = attempted = stalled = 0
+        while accepted < len(split_labels):
+            size = min(len(split_labels) - accepted, writer.chunk_size)
             materials, thicknesses, spectra = simulate(layer, size)
-            attempted[layer] += size
+            attempted += size
             mask = (
                 similarity_filter.accept(spectra)
                 if similarity_filter is not None
@@ -279,30 +274,26 @@ def fill_split_quotas(
             )
             count = int(np.count_nonzero(mask))
             if count:
-                start = accepted[layer]
                 writer.append(
                     layer,
-                    labels[layer][start : start + count],
+                    split_labels[accepted : accepted + count],
                     materials[mask],
                     thicknesses[mask],
                     spectra[mask],
                 )
-                accepted[layer] += count
-                stalled[layer] = 0
+                accepted += count
+                stalled = 0
             elif similarity_filter is not None:
-                stalled[layer] += 1
-                if stalled[layer] >= MAX_CONSECUTIVE_REJECTED_BATCHES:
+                stalled += 1
+                if stalled >= MAX_CONSECUTIVE_REJECTED_BATCHES:
                     raise RuntimeError(
-                        f"No spectra accepted in {stalled[layer]} consecutive batches for {layer} layers. "
-                        f"Requested {len(labels[layer])}, accepted {accepted[layer]}, attempted {attempted[layer]}. "
+                        f"No spectra accepted in {stalled} consecutive batches for {layer} layers. "
+                        f"Requested {len(split_labels)}, accepted {accepted}, attempted {attempted}. "
                         f"closest_neighbor_threshold={similarity_filter.threshold}."
                     )
             print(
-                f"{layer} layers: accepted {accepted[layer]}/{len(labels[layer])} after {attempted[layer]} attempts"
+                f"{layer} layers: accepted {accepted}/{len(split_labels)} after {attempted} attempts"
             )
-        active_layers = [
-            layer for layer in active_layers if accepted[layer] < len(labels[layer])
-        ]
 
 
 def main() -> None:

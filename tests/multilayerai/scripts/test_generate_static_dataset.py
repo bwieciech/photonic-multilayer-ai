@@ -60,17 +60,18 @@ class TestGenerateStaticDataset(unittest.TestCase):
             )
         self.assertEqual(path.read_bytes(), b"previous generation")
 
-    def test_disabled_filter_fills_the_last_partial_batch_without_retries(self) -> None:
+    def test_disabled_filter_fills_unsorted_layer_quotas_in_ascending_batches(
+        self,
+    ) -> None:
         # given
-        quotas = {DatasetType.TRAIN: {1: 3}}
-        sizes = [2, 1]
+        quotas = {DatasetType.TRAIN: {2: 1, 1: 3}}
+        expected_batches = [(1, 2), (1, 1), (2, 1)]
 
         def simulate(layer, size):
-            self.assertEqual(layer, 1)
-            self.assertEqual(size, sizes.pop(0))
+            self.assertEqual((layer, size), expected_batches.pop(0))
             return (
-                np.full((size, 3), 1),
-                np.full((size, 3), 0.2),
+                np.full((size, layer + 2), 1),
+                np.full((size, layer + 2), 0.2),
                 np.full((size, 2, 3), 1 / 3),
             )
 
@@ -81,14 +82,14 @@ class TestGenerateStaticDataset(unittest.TestCase):
             # when
             generate_static_dataset.fill_split_quotas(
                 writer,
-                {1: np.zeros(3, dtype=np.int8)},
+                {2: np.zeros(1, dtype=np.int8), 1: np.zeros(3, dtype=np.int8)},
                 None,
                 np.random.default_rng(1),
                 simulate,
             )
             # then
-            self.assertEqual(file.attrs["num_rows"], 3)
-            self.assertEqual(sizes, [])
+            self.assertEqual(file.attrs["num_rows"], 4)
+            self.assertEqual(expected_batches, [])
 
     def test_stalled_similarity_filter_fails_without_publishing_a_partial_dataset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -403,6 +404,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
         configs = self._material_configs()
         materials_to_indices = self._materials_to_indices(["Air", "A", "B"])
         wavelengths_um = [1.0, 2.0]
+        spectrum = {"R": np.zeros((1, 2, 1)), "T": np.ones((1, 2, 1))}
 
         with tempfile.TemporaryDirectory() as temp_dir:
             config = replace(
@@ -420,7 +422,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             with mock.patch.object(
                 generate_static_dataset,
                 "unpolarized_RT_vec",
-                side_effect=_fake_unpolarized_rt_vec,
+                side_effect=[spectrum],
             ):
                 with mock.patch.object(
                     generate_static_dataset,
@@ -446,9 +448,9 @@ class TestGenerateStaticDataset(unittest.TestCase):
             # then
             with h5py.File(os.path.join(temp_dir, "dataset.hdf5"), "r") as reader:
                 self.assertTrue(bool(reader.attrs["initialized"]))
-                self.assertGreater(int(reader.attrs["num_rows"]), 0)
-                self.assertGreater(
-                    int(reader[DatasetType.TRAIN.name].attrs["num_rows"]), 0
+                self.assertEqual(int(reader.attrs["num_rows"]), 1)
+                self.assertEqual(
+                    int(reader[DatasetType.TRAIN.name].attrs["num_rows"]), 1
                 )
 
     def test_generate_dataset_does_not_sample_air_in_finite_layers(self) -> None:
@@ -459,6 +461,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
         }
         materials_to_indices = self._materials_to_indices(["Air", "A"])
         wavelengths_um = [1.0, 2.0]
+        spectrum = {"R": np.zeros((1, 2, 1)), "T": np.ones((1, 2, 1))}
 
         with tempfile.TemporaryDirectory() as temp_dir:
             config = replace(
@@ -476,7 +479,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             with mock.patch.object(
                 generate_static_dataset,
                 "unpolarized_RT_vec",
-                side_effect=_fake_unpolarized_rt_vec,
+                side_effect=[spectrum],
             ):
                 # when
                 generate_static_dataset.generate_dataset(
