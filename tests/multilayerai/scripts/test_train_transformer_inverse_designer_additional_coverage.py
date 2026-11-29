@@ -1325,11 +1325,16 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
 
         class DummyModel(torch.nn.Module):
             init_kwargs: Dict[str, Any] = {}
+            requested_device: Optional[torch.device] = None
 
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__()
                 DummyModel.init_kwargs = dict(kwargs)
                 self._param = torch.nn.Parameter(torch.zeros(1))
+
+            def to(self, device: torch.device) -> "DummyModel":
+                DummyModel.requested_device = device
+                return super().to(device)
 
         def build_dataloaders_stub(
             train_dataset: RTADataset,
@@ -1409,6 +1414,10 @@ class TestTrainTransformerInverseDesignerAdditionalCoverage(unittest.TestCase):
 
             # then
             self.assertTrue(os.path.isdir(run_dir))
+            self.assertEqual(
+                DummyModel.requested_device,
+                torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+            )
             self.assertEqual(int(DummyModel.init_kwargs["max_seq_len"]), 4)
             self.assertEqual(
                 int(DummyModel.init_kwargs["max_seq_len"]),

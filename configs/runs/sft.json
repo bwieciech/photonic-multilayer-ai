@@ -3,6 +3,13 @@
   "refractive_indices_dir": "data/refractive_indices",
   "output_path": "runs/sft",
   "training_method": "sft",
+  "thin_film_materials": [
+    "Ag", "Al", "Al2O3", "AlN", "Au", "Ge", "HfO2", "MgF2",
+    "Si", "Si3N4", "SiO2", "Ta2O5", "TiN", "TiO2", "ZnSe"
+  ],
+  "substrate_materials": [
+    "Al2O3", "Ge", "LZOS%20K108", "MgF2", "Si", "SiO2", "ZnSe"
+  ],
   "seed": 42,
   "num_epochs": 1,
   "learning_rate": 0.002,

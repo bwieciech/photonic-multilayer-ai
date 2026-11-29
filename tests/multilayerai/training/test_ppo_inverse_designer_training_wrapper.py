@@ -52,6 +52,8 @@ class DummyConstantPolicyInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self.material_bias.view(1, 1, -1).expand(
@@ -83,6 +85,8 @@ class DummyConstantPolicyInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         raise NotImplementedError
 
@@ -109,6 +113,8 @@ class ThicknessCapturePolicyInverseDesigner(DummyConstantPolicyInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         self.seen_sos_thickness = current_thicknesses[:, 0].detach().cpu()
         return super().forward(
@@ -144,6 +150,8 @@ class DummyFixedTrajectoryInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self._material_bias.view(1, 1, -1).expand(
@@ -177,6 +185,8 @@ class DummyFixedTrajectoryInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         batch_size = int(rta_targets.shape[0])
         max_steps = int(max_steps)
@@ -816,7 +826,7 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         # then
         log_range = float(np.log(wrapper._t_max_um - wrapper._t_min_um))
         expected_step0 = 0.0
-        expected_step1 = -float(np.log(3.0)) - log_range
+        expected_step1 = -float(np.log(2.0)) - log_range
         expected_step2 = -float(np.log(3.0)) - log_range
         expected_step3 = -float(np.log(4.0))
         expected_log_prob = torch.tensor(
@@ -828,7 +838,7 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         )
 
         expected_entropy = torch.tensor(
-            [[0.0, float(np.log(3.0)), float(np.log(3.0)), float(np.log(4.0))]],
+            [[0.0, float(np.log(2.0)), float(np.log(3.0)), float(np.log(4.0))]],
             dtype=torch.float32,
         )
         self.assertTrue(
@@ -978,8 +988,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
     def test_train_step_accepts_dataset_batch_and_logs_steps(self) -> None:
         # given
         device = torch.device("cpu")
-        material_sequence = torch.tensor([0, 0, 0, 5], dtype=torch.long)
-        thickness_sequence = torch.tensor([0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        material_sequence = torch.tensor([0, 1, 0, 5], dtype=torch.long)
+        thickness_sequence = torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32)
         model = DummyFixedTrajectoryInverseDesigner(
             num_tokens=6,
             padding_idx=3,
@@ -990,8 +1000,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
         wrapper = PPOInverseDesignerTrainingWrapper(
             optimizer=optimizer,
-            indices_to_alias={0: "Air"},
-            refractive_indices_by_alias={"Air": lambda wl: 1.0},
+            indices_to_alias={0: "Air", 1: "Film"},
+            refractive_indices_by_alias={"Air": lambda wl: 1.0, "Film": lambda wl: 1.4},
             wavelengths_um=[1.0],
             t_min_um=0.01,
             t_max_um=0.5,
@@ -1057,12 +1067,13 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
             material_sequence=torch.tensor(
                 [
                     dataset.materials_to_indices["Air"],
+                    dataset.materials_to_indices["Ge"],
                     dataset.materials_to_indices["Air"],
                     dataset.end_of_structure_idx,
                 ],
                 dtype=torch.long,
             ),
-            thickness_sequence=torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32),
+            thickness_sequence=torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32),
         )
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-2)
         wrapper = PPOInverseDesignerTrainingWrapper(
@@ -1101,8 +1112,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
     def test_train_epoch_is_full_dataloader_pass(self) -> None:
         # given
         device = torch.device("cpu")
-        material_sequence = torch.tensor([0, 0, 0, 5], dtype=torch.long)
-        thickness_sequence = torch.tensor([0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        material_sequence = torch.tensor([0, 1, 0, 5], dtype=torch.long)
+        thickness_sequence = torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32)
         model = DummyFixedTrajectoryInverseDesigner(
             num_tokens=6,
             padding_idx=3,
@@ -1113,8 +1124,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
         wrapper = PPOInverseDesignerTrainingWrapper(
             optimizer=optimizer,
-            indices_to_alias={0: "Air"},
-            refractive_indices_by_alias={"Air": lambda wl: 1.0},
+            indices_to_alias={0: "Air", 1: "Film"},
+            refractive_indices_by_alias={"Air": lambda wl: 1.0, "Film": lambda wl: 1.4},
             wavelengths_um=[1.0],
             t_min_um=0.01,
             t_max_um=0.5,
@@ -1154,14 +1165,14 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
             num_tokens=6,
             padding_idx=3,
             end_of_structure_idx=5,
-            material_sequence=torch.tensor([0, 0, 0, 5], dtype=torch.long),
-            thickness_sequence=torch.tensor([0.0, 0.0, 0.0, 0.0], dtype=torch.float32),
+            material_sequence=torch.tensor([0, 1, 0, 5], dtype=torch.long),
+            thickness_sequence=torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32),
         ).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
         wrapper = PPOInverseDesignerTrainingWrapper(
             optimizer=optimizer,
-            indices_to_alias={0: "Air"},
-            refractive_indices_by_alias={"Air": lambda wl: 1.0},
+            indices_to_alias={0: "Air", 1: "Film"},
+            refractive_indices_by_alias={"Air": lambda wl: 1.0, "Film": lambda wl: 1.4},
             wavelengths_um=[1.0],
             t_min_um=0.01,
             t_max_um=0.5,
@@ -1311,8 +1322,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         optimizer = torch.optim.Adam([torch.nn.Parameter(torch.zeros(()))], lr=1e-3)
         wrapper = PPOInverseDesignerTrainingWrapper(
             optimizer=optimizer,
-            indices_to_alias={0: "Air"},
-            refractive_indices_by_alias={"Air": lambda wl: 1.0},
+            indices_to_alias={0: "Air", 1: "Film"},
+            refractive_indices_by_alias={"Air": lambda wl: 1.0, "Film": lambda wl: 1.4},
             wavelengths_um=[1.0],
             t_min_um=0.1,
             t_max_um=1.1,
@@ -1330,8 +1341,8 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
             num_tokens=6,
             padding_idx=3,
             end_of_structure_idx=5,
-            material_sequence=torch.tensor([0, 0, 0, 5], dtype=torch.long),
-            thickness_sequence=torch.zeros((4,), dtype=torch.float32),
+            material_sequence=torch.tensor([0, 1, 0, 5], dtype=torch.long),
+            thickness_sequence=torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32),
         )
         dataloader = [{"target_rta": torch.zeros((2, 1, 3), dtype=torch.float32)}]
 
@@ -1600,7 +1611,12 @@ class TestPPOInverseDesignerTrainingWrapper(unittest.TestCase):
         )
 
         mask_action_empty = wrapper._build_action_mask(
-            num_tokens=6,
+            model=DummyConstantPolicyInverseDesigner(
+                num_tokens=6,
+                padding_idx=3,
+                start_of_structure_idx=4,
+                end_of_structure_idx=5,
+            ),
             current_materials=torch.empty((1, 0), dtype=torch.long),
             dtype=torch.float32,
         )

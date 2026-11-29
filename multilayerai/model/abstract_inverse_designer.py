@@ -27,6 +27,14 @@ class InverseDesignerDecodeOutput:
 
 
 class AbstractInverseDesigner(abc.ABC, torch.nn.Module):
+    thin_film_mask: Optional[torch.Tensor]
+    substrate_mask: Optional[torch.Tensor]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("thin_film_mask", None, persistent=False)
+        self.register_buffer("substrate_mask", None, persistent=False)
+
     @abc.abstractmethod
     def forward(
         self,
@@ -36,6 +44,8 @@ class AbstractInverseDesigner(abc.ABC, torch.nn.Module):
         action_mask: Optional[
             torch.Tensor
         ] = None,  # (batch, num_tokens) or (batch, seq_len, num_tokens)
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         """Forward pass.
 
@@ -52,5 +62,7 @@ class AbstractInverseDesigner(abc.ABC, torch.nn.Module):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         raise NotImplementedError

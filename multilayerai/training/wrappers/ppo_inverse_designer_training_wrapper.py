@@ -26,9 +26,6 @@ from multilayerai.utils.tmm import (
     compute_rta_norm,
     preprocess_model_outputs_for_tmm,
 )
-from multilayerai.utils.inverse_designer_action_mask import (
-    build_inverse_designer_action_mask,
-)
 
 
 @dataclass(frozen=True)
@@ -465,10 +462,10 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         model.eval()
 
         with torch.no_grad():
-            decode_output = model.decode(
+            decode_output = self._decode(
+                model=model,
                 rta_targets=rta_targets,
                 greedy=False,
-                max_steps=self._max_steps,
                 num_samples=1,
             )
 
@@ -593,7 +590,6 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         mask_active: torch.Tensor,
     ) -> PolicyStatistics:
         batch_size, max_steps = action_materials.shape
-        num_tokens = self._end_of_structure_idx + 1
         current_materials = torch.cat(
             [
                 torch.full(
@@ -619,8 +615,8 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             dim=1,
         )
         action_mask = self._build_action_mask(
+            model=model,
             current_materials=current_materials,
-            num_tokens=num_tokens,
             dtype=torch.float32,
         )
         step_output = model.forward(
@@ -791,10 +787,10 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
                 batch_size = int(rta_targets.shape[0])
                 num_examples += batch_size
 
-                decode_output = model.decode(
+                decode_output = self._decode(
+                    model=model,
                     rta_targets=rta_targets,
                     greedy=greedy,
-                    max_steps=self._max_steps,
                     num_samples=1,
                 )
                 materials = decode_output.materials[:, 0, :]
@@ -1017,23 +1013,6 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             l1_weight=self._reward_l1_weight,
             shape_weight=self._reward_shape_weight,
             band_weight=self._reward_band_weight,
-        )
-
-    def _build_action_mask(
-        self,
-        current_materials: torch.Tensor,
-        num_tokens: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        return build_inverse_designer_action_mask(
-            current_materials=current_materials,
-            num_tokens=num_tokens,
-            padding_idx=self._padding_idx,
-            start_of_structure_idx=self._start_of_structure_idx,
-            end_of_structure_idx=self._end_of_structure_idx,
-            air_material_idx=self._air_material_idx,
-            min_eos_step=self._min_eos_step,
-            dtype=dtype,
         )
 
     def _build_thickness_state_mask(

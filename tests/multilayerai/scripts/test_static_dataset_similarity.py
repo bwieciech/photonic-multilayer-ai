@@ -76,7 +76,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
 
         # then
         self.assertEqual(
-            [len(set(call.args[2])) for call in sample.call_args_list], [2] * 5
+            [set(call.args[2]) for call in sample.call_args_list], [{"X", "Y"}] * 5
         )
         self.assertEqual(
             progress.getvalue().splitlines(),

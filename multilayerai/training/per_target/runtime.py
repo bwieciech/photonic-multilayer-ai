@@ -109,6 +109,9 @@ def build_temperature_controlled_model(
     checkpoint: Mapping[str, Any],
 ) -> TemperatureControlledTransformerInverseDesigner:
     rta_mean, rta_std = extract_checkpoint_normalization_stats_or_raise(checkpoint)
+    thin_film_indices, substrate_indices = configuration.resolve_material_role_indices(
+        target_dataset.materials_to_indices
+    )
     model = TemperatureControlledTransformerInverseDesigner(
         num_tokens=target_dataset.num_tokens,
         embedding_size=configuration.embedding_size,
@@ -135,6 +138,8 @@ def build_temperature_controlled_model(
         num_encoder_blocks=configuration.num_encoder_blocks,
         encoder_num_heads=configuration.encoder_num_heads,
         encoder_ff_hidden_dim=configuration.encoder_ff_hidden_dim,
+        thin_film_indices=thin_film_indices,
+        substrate_indices=substrate_indices,
     )
     model_state_dict = checkpoint["model_state_dict"]
     model.load_state_dict(_normalize_state_dict_keys(model_state_dict))

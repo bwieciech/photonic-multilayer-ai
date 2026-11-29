@@ -1,7 +1,8 @@
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Optional, Self
+from typing import Any, List, Literal, Mapping, Optional, Self, Tuple
 
 from multilayerai.activation import DEFAULT_ACTIVATION
+from multilayerai.configuration.material_roles import resolve_material_aliases
 from multilayerai.configuration.transformer_architecture import (
     DEFAULT_FAN_P_RATIO,
     DEFAULT_NUM_THICKNESS_FREQUENCIES,
@@ -109,6 +110,26 @@ class TransformerInverseDesignerTrainingConfiguration:
     checkpoint_interval_epochs: float = 1.0
     evaluate_test_on_finish: bool = True
     position_embedding_type: PositionEmbeddingType = "rope"
+    thin_film_materials: Optional[List[str]] = None
+    substrate_materials: Optional[List[str]] = None
+
+    def resolve_material_role_indices(
+        self, materials_to_indices: Mapping[str, int]
+    ) -> Tuple[Optional[List[int]], Optional[List[int]]]:
+        def indices_for(
+            aliases: Optional[List[str]], field: str
+        ) -> Optional[List[int]]:
+            if aliases is None:
+                return None
+            selected = resolve_material_aliases(
+                aliases, materials_to_indices, field=field
+            )
+            return [materials_to_indices[alias] for alias in selected]
+
+        return (
+            indices_for(self.thin_film_materials, "thin_film_materials"),
+            indices_for(self.substrate_materials, "substrate_materials"),
+        )
 
     @classmethod
     def from_dict(cls, settings: Mapping[str, Any]) -> Self:

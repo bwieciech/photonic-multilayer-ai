@@ -7,7 +7,32 @@ from typing import Any, Dict, Mapping, Optional
 import torch
 from torch.utils.data import DataLoader
 
-from multilayerai.model.abstract_inverse_designer import AbstractInverseDesigner
+from multilayerai.model.abstract_inverse_designer import (
+    AbstractInverseDesigner,
+    InverseDesignerDecodeOutput,
+)
+from multilayerai.utils.inverse_designer_action_mask import (
+    build_inverse_designer_action_mask,
+)
+
+
+def validate_reference_material_roles(
+    model: AbstractInverseDesigner, reference_model: AbstractInverseDesigner
+) -> None:
+    for role, policy_mask, reference_mask in (
+        ("thin-film", model.thin_film_mask, reference_model.thin_film_mask),
+        ("substrate", model.substrate_mask, reference_model.substrate_mask),
+    ):
+        if policy_mask is reference_mask:
+            continue
+        if (
+            policy_mask is None
+            or reference_mask is None
+            or not torch.equal(policy_mask, reference_mask)
+        ):
+            raise ValueError(
+                f"The policy and reference model have different {role} material constraints."
+            )
 
 
 @dataclass
@@ -79,6 +104,40 @@ class AbstractInverseDesignerTrainingWrapper(abc.ABC):
     @abc.abstractmethod
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         raise NotImplementedError
+
+    def _decode(
+        self,
+        model: AbstractInverseDesigner,
+        rta_targets: torch.Tensor,
+        greedy: bool,
+        num_samples: int,
+    ) -> InverseDesignerDecodeOutput:
+        return model.decode(
+            rta_targets=rta_targets,
+            greedy=greedy,
+            max_steps=self._max_steps,
+            num_samples=num_samples,
+            min_eos_step=self._min_eos_step,
+        )
+
+    def _build_action_mask(
+        self,
+        model: AbstractInverseDesigner,
+        current_materials: torch.Tensor,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        return build_inverse_designer_action_mask(
+            current_materials=current_materials,
+            num_tokens=self._end_of_structure_idx + 1,
+            padding_idx=self._padding_idx,
+            start_of_structure_idx=self._start_of_structure_idx,
+            end_of_structure_idx=self._end_of_structure_idx,
+            air_material_idx=self._air_material_idx,
+            min_eos_step=self._min_eos_step,
+            dtype=dtype,
+            thin_film_mask=model.thin_film_mask,
+            substrate_mask=model.substrate_mask,
+        )
 
     def _extract_rta_targets(self, batch: Any, device: torch.device) -> torch.Tensor:
         if hasattr(batch, "target_rta"):

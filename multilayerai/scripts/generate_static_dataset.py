@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 
 from multilayerai.configuration import DatasetConfiguration
 from multilayerai.configuration.dataset_configuration import MaterialConfiguration
+from multilayerai.configuration.material_roles import resolve_material_aliases
 from multilayerai.dataset.static_split_plan import (
     build_layer_quotas,
     shuffle_split_labels,
@@ -85,6 +86,22 @@ def sample_structure(
     return output_materials, output_refractive_indices, output_thicknesses
 
 
+def resolve_sampling_materials(
+    config: DatasetConfiguration, available_materials_aliases: List[str]
+) -> Tuple[List[str], List[str]]:
+    films = resolve_material_aliases(
+        config.thin_film_materials,
+        available_materials_aliases,
+        field="thin_film_materials",
+    )
+    substrates = resolve_material_aliases(
+        config.substrate_materials,
+        available_materials_aliases,
+        field="substrate_materials",
+    )
+    return films, substrates
+
+
 def simulate_structure_batch(
     dataset_config: DatasetConfiguration,
     available_materials_configurations_by_alias: Dict[str, MaterialConfiguration],
@@ -95,12 +112,21 @@ def simulate_structure_batch(
     chunk_length: int,
     rng: np.random.Generator,
 ) -> Tuple[NDArray[int], NDArray[float], NDArray[float]]:
-    finite_aliases = [alias for alias in available_materials_aliases if alias != "Air"]
-    num_materials = rng.integers(
-        dataset_config.num_materials_lo,
-        dataset_config.num_materials_hi + 1,
-        chunk_length,
+    finite_aliases, substrate_aliases = resolve_sampling_materials(
+        dataset_config, available_materials_aliases
     )
+    minimum = dataset_config.num_materials_lo
+    maximum = dataset_config.num_materials_hi
+    if (
+        type(minimum) is not int
+        or type(maximum) is not int
+        or not 1 <= minimum <= maximum <= len(finite_aliases)
+    ):
+        raise ValueError(
+            "Expected 1 <= num_materials_lo <= num_materials_hi <= the number "
+            f"of thin_film_materials ({len(finite_aliases)})."
+        )
+    num_materials = rng.integers(minimum, maximum + 1, chunk_length)
     (
         structures_materials,
         structures_refractive_indices,
@@ -112,11 +138,7 @@ def simulate_structure_batch(
                     available_materials_configurations_by_alias,
                     materials_to_indices,
                     rng.choice(
-                        (
-                            finite_aliases
-                            if num_materials_example == 1
-                            else available_materials_aliases
-                        ),
+                        finite_aliases,
                         num_materials_example,
                         replace=False,
                     ),
@@ -128,7 +150,7 @@ def simulate_structure_batch(
         )
     )
     inf_layer_aliases = rng.choice(
-        list(available_materials_aliases),
+        substrate_aliases,
         size=len(structures_materials),
     )
     structures_materials = pad_with(
@@ -184,6 +206,8 @@ def generate_dataset(
     wavelengths_um: Collection[float],
     dataset_path: str | None = None,
 ) -> None:
+    # Check the configuration before creating a file, including for empty splits.
+    resolve_sampling_materials(dataset_config, available_materials_aliases)
     if dataset_path is None:
         dataset_path = prepare_output_dataset_path(dataset_config.output_dir)
     seed = np.random.SeedSequence(dataset_config.random_seed)

@@ -49,6 +49,8 @@ class DummySFTInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self._material_bias.view(1, 1, -1).expand(
@@ -78,6 +80,8 @@ class DummySFTInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         batch_size = int(rta_targets.shape[0])
         num_samples = int(num_samples)
@@ -668,7 +672,7 @@ class TestSFTInverseDesignerTrainingWrapper(unittest.TestCase):
         np.testing.assert_array_equal(materials_out, materials_with_start)
         np.testing.assert_array_equal(thicknesses_out, thicknesses_with_start)
         empty_action_mask = wrapper._build_action_mask(
-            num_tokens=5,
+            model=model,
             current_materials=torch.empty((1, 0), dtype=torch.long),
             dtype=torch.float32,
         )

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 @dataclass
@@ -29,6 +29,8 @@ class DatasetConfiguration:
     closest_neighbor_threshold: Optional[float] = 0.995
     random_seed: Optional[int] = 123
     layer_counts_by_split: Optional[Dict[str, Dict[str, int]]] = None
+    thin_film_materials: Optional[List[str]] = None
+    substrate_materials: Optional[List[str]] = None
 
     @classmethod
     def from_dict(cls, settings: Dict[str, Any]) -> "DatasetConfiguration":

@@ -26,6 +26,8 @@ class DummyInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         raise NotImplementedError
 
@@ -35,6 +37,8 @@ class DummyInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         raise NotImplementedError
 

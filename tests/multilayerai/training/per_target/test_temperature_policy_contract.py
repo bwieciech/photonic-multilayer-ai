@@ -115,6 +115,7 @@ class TestTemperaturePolicyContract(unittest.TestCase):
                 current_materials=current_materials,
                 current_thicknesses=current_thicknesses,
                 action_mask=action_mask,
+                min_eos_step=5,
             )
 
         # then
@@ -123,6 +124,7 @@ class TestTemperaturePolicyContract(unittest.TestCase):
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
             action_mask=action_mask,
+            min_eos_step=5,
         )
         torch.testing.assert_close(
             output.material_logits,
@@ -151,6 +153,7 @@ class TestTemperaturePolicyContract(unittest.TestCase):
                 greedy=False,
                 max_steps=3,
                 num_samples=2,
+                min_eos_step=5,
             )
         saved = model.get_last_decode_output()
         output.materials.fill_(-1)
@@ -161,12 +164,26 @@ class TestTemperaturePolicyContract(unittest.TestCase):
             greedy=False,
             max_steps=3,
             num_samples=2,
+            min_eos_step=5,
         )
         self.assertIs(output, base_output)
         self.assertFalse(torch.all(saved.materials == -1))
         second_copy = model.get_last_decode_output()
         saved.materials.fill_(-2)
         self.assertFalse(torch.all(second_copy.materials == -2))
+
+    def test_decode_defaults_to_the_training_minimum_of_three_steps(self) -> None:
+        # given
+        model = build_uninitialized_temperature_model()
+
+        # when
+        with patch.object(
+            TransformerInverseDesigner, "decode", return_value=build_decode_output()
+        ) as decode:
+            model.decode(torch.zeros((1, 2, 3)), greedy=True, max_steps=5)
+
+        # then
+        self.assertEqual(decode.call_args.kwargs["min_eos_step"], 3)
 
     def test_last_decode_output_rejects_access_before_decode(self) -> None:
         # given

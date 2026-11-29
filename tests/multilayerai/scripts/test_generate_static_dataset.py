@@ -468,8 +468,8 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 num_training_structures=1,
                 num_layers_lo=3,
                 num_layers_hi=3,
-                num_materials_lo=2,
-                num_materials_hi=2,
+                num_materials_lo=1,
+                num_materials_hi=1,
                 max_chunk_size=10,
             )
 
@@ -522,8 +522,8 @@ class TestGenerateStaticDataset(unittest.TestCase):
             "refractive_indices_dir": "/does/not/matter",
             "output_dir": "/tmp/does/not/matter",
             "max_chunk_size": 10,
-            "num_materials_lo": 2,
-            "num_materials_hi": 2,
+            "num_materials_lo": 1,
+            "num_materials_hi": 1,
             "num_layers_lo": 2,
             "num_layers_hi": 2,
             "wavelength_um_lo": 1.0,

@@ -103,6 +103,8 @@ def build_model(
     device: torch.device = torch.device("cpu"),
 ) -> torch.nn.Module:
     model = torch.nn.Module()
+    model.register_buffer("thin_film_mask", None, persistent=False)
+    model.register_buffer("substrate_mask", None, persistent=False)
     model.register_parameter(
         "device_anchor",
         torch.nn.Parameter(torch.tensor(0.0, dtype=torch.float32, device=device)),
@@ -409,6 +411,8 @@ class TestPolicyDiagnosticsContract(unittest.TestCase):
                 "air_material_idx": 3,
                 "min_eos_step": 4,
                 "dtype": torch.float32,
+                "thin_film_mask": None,
+                "substrate_mask": None,
             },
         )
 

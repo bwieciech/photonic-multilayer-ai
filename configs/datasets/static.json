@@ -1,6 +1,13 @@
 {
   "refractive_indices_dir": "data/refractive_indices",
   "output_dir": "data/static",
+  "thin_film_materials": [
+    "Ag", "Al", "Al2O3", "AlN", "Au", "Ge", "HfO2", "MgF2",
+    "Si", "Si3N4", "SiO2", "Ta2O5", "TiN", "TiO2", "ZnSe"
+  ],
+  "substrate_materials": [
+    "Al2O3", "Ge", "LZOS%20K108", "MgF2", "Si", "SiO2", "ZnSe"
+  ],
   "max_chunk_size": 16384,
   "num_materials_lo": 2,
   "num_materials_hi": 5,

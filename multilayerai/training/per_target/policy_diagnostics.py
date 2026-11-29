@@ -9,6 +9,9 @@ from multilayerai.training.per_target.dataset import SingleTargetDataset
 from multilayerai.training.per_target.temperature_policy import (
     TemperatureControlledTransformerInverseDesigner,
 )
+from multilayerai.training.wrappers.abstract_inverse_designer_training_wrapper import (
+    validate_reference_material_roles,
+)
 from multilayerai.utils.inverse_designer_action_mask import (
     build_inverse_designer_action_mask,
 )
@@ -30,6 +33,7 @@ def compute_policy_diagnostics(
     t_max_um: float,
     min_eos_step: int = 3,
 ) -> PolicyDiagnostics:
+    validate_reference_material_roles(model, reference_model)
     device = next(model.parameters()).device
     action_materials = decode_output.materials.reshape(
         -1, decode_output.materials.shape[-1]
@@ -57,6 +61,8 @@ def compute_policy_diagnostics(
         end_of_structure_idx=target_dataset.end_of_structure_idx,
         air_material_idx=target_dataset.materials_to_indices["Air"],
         min_eos_step=min_eos_step,
+        thin_film_mask=model.thin_film_mask,
+        substrate_mask=model.substrate_mask,
         dtype=torch.float32,
     )
 

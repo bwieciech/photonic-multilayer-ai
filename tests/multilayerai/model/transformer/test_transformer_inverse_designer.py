@@ -86,7 +86,7 @@ class TestTransformerInverseDesignerBuffers(unittest.TestCase):
 
 class TestTransformerInverseDesignerBetaHead(unittest.TestCase):
     def _create_model(self) -> TransformerInverseDesigner:
-        num_tokens: int = 4
+        num_tokens: int = 5
         embedding_size: int = 8
         padding_token_idx: int = 0
         start_of_structure_token_idx: int = 1
@@ -287,7 +287,7 @@ class TestTransformerInverseDesignerBetaHead(unittest.TestCase):
 
 class TestTransformerInverseDesignerNormalization(unittest.TestCase):
     def _create_model(self) -> TransformerInverseDesigner:
-        num_tokens: int = 4
+        num_tokens: int = 5
         embedding_size: int = 8
         padding_token_idx: int = 0
         start_of_structure_token_idx: int = 1
@@ -399,7 +399,7 @@ class TestTransformerInverseDesignerNormalization(unittest.TestCase):
 
     def test_normalize_rta_with_tiny_std_is_finite(self) -> None:
         # given
-        num_tokens: int = 4
+        num_tokens: int = 5
         embedding_size: int = 8
         padding_token_idx: int = 0
         start_of_structure_token_idx: int = 1
@@ -504,7 +504,8 @@ class TestTransformerInverseDesignerForward(unittest.TestCase):
         self.assertEqual(output.value.shape, (batch_size, sequence_length, 1))
         self.assertTrue(torch.isneginf(output.material_logits[..., 0]).all())
         self.assertTrue(torch.isneginf(output.material_logits[..., 1]).all())
-        self.assertTrue(torch.isfinite(output.material_logits[..., 3]).all())
+        self.assertTrue(torch.isfinite(output.material_logits[:, 0, 3]).all())
+        self.assertTrue(torch.isneginf(output.material_logits[:, 1, 3]).all())
         self.assertTrue(torch.isfinite(output.thickness_mu).all())
         self.assertTrue(torch.isfinite(output.thickness_kappa).all())
         self.assertTrue(torch.isfinite(output.value).all())
@@ -823,6 +824,8 @@ class DummyTransformerInverseDesigner(TransformerInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         device = current_materials.device
@@ -832,12 +835,9 @@ class DummyTransformerInverseDesigner(TransformerInverseDesigner):
         step_idx = seq_len - 1
         if step_idx in self.logit_schedule:
             logits[:, -1, self.logit_schedule[step_idx]] = 2.0
-        logits[..., self.padding_token_idx] = -torch.inf
-        logits[..., self.start_of_structure_token_idx] = -torch.inf
-        if action_mask is not None:
-            if action_mask.ndim == 2:
-                action_mask = action_mask.unsqueeze(1)
-            logits = logits.masked_fill(action_mask == 0, -torch.inf)
+        logits = self._mask_material_logits(
+            logits, current_materials, min_eos_step, action_mask
+        )
         thickness_mu = (
             self.thickness_mu_by_token.to(device)
             .view(1, 1, -1)
@@ -910,6 +910,8 @@ class ThicknessDependentEosDummyTransformerInverseDesigner(TransformerInverseDes
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         device = current_materials.device
@@ -924,12 +926,9 @@ class ThicknessDependentEosDummyTransformerInverseDesigner(TransformerInverseDes
             logits[:, -1, self.end_of_structure_idx] = (
                 self.eos_logit_base + self.eos_logit_thickness_coef * last_thickness
             )
-        logits[..., self.padding_token_idx] = -torch.inf
-        logits[..., self.start_of_structure_token_idx] = -torch.inf
-        if action_mask is not None:
-            if action_mask.ndim == 2:
-                action_mask = action_mask.unsqueeze(1)
-            logits = logits.masked_fill(action_mask == 0, -torch.inf)
+        logits = self._mask_material_logits(
+            logits, current_materials, min_eos_step, action_mask
+        )
         thickness_mu = (
             self.thickness_mu_by_token.to(device)
             .view(1, 1, -1)
@@ -1041,7 +1040,7 @@ class TestTransformerInverseDesignerDecode(unittest.TestCase):
         start_of_structure_token_idx = 1
         end_of_structure_idx = 2
         air_material_idx = 3
-        logit_schedule = {1: air_material_idx, 2: 4, 3: 4}
+        logit_schedule = {1: 4, 2: air_material_idx, 3: 4}
         model = DummyTransformerInverseDesigner(
             num_tokens=6,
             padding_token_idx=padding_token_idx,
@@ -1061,14 +1060,24 @@ class TestTransformerInverseDesignerDecode(unittest.TestCase):
         )
 
         # then
-        self.assertEqual(int(output.materials[0, 0, 0]), air_material_idx)
-        self.assertEqual(int(output.materials[0, 0, 1]), air_material_idx)
-        self.assertEqual(int(output.materials[0, 0, 2]), end_of_structure_idx)
-        self.assertEqual(int(output.materials[0, 0, 3]), padding_token_idx)
-        self.assertTrue(torch.allclose(output.log_prob_mat[0, 0, 2], torch.tensor(0.0)))
-        self.assertTrue(
-            torch.allclose(output.entropy_state[0, 0, 2], torch.tensor(0.0))
+        torch.testing.assert_close(
+            output.materials,
+            torch.tensor(
+                [
+                    [
+                        [
+                            air_material_idx,
+                            4,
+                            air_material_idx,
+                            end_of_structure_idx,
+                            padding_token_idx,
+                        ]
+                    ]
+                ]
+            ),
         )
+        self.assertEqual(float(output.log_prob_mat[0, 0, 3]), 0.0)
+        self.assertEqual(float(output.entropy_state[0, 0, 3]), 0.0)
 
     def test_decode_marks_invalid_when_no_eos(self) -> None:
         # given
@@ -1120,12 +1129,12 @@ class TestTransformerInverseDesignerDecode(unittest.TestCase):
         )
 
         # then
-        allowed_mu = thickness_mu_by_token[3:6]
-        allowed_kappa = thickness_kappa_by_token[3:6]
+        allowed_mu = thickness_mu_by_token[3:5]
+        allowed_kappa = thickness_kappa_by_token[3:5]
         alpha = allowed_mu * allowed_kappa
         beta = (1.0 - allowed_mu) * allowed_kappa
         expected_beta_entropy = model._compute_beta_entropy(alpha, beta).mean()
-        expected_entropy_mat = torch.log(torch.tensor(3.0))
+        expected_entropy_mat = torch.log(torch.tensor(2.0))
         expected_total = expected_entropy_mat + expected_beta_entropy
         self.assertTrue(
             torch.allclose(output.entropy[0, 0, 1], expected_total, atol=1e-5)
@@ -1231,45 +1240,24 @@ class TestTransformerInverseDesignerDecode(unittest.TestCase):
         # then
         entropy_finite_layer = output.entropy[0, 0, 1]
         entropy_substrate = output.entropy[0, 0, 2]
-        action_mask = model._build_action_mask(
-            step_idx=1,
-            batch_size=1,
-            device=torch.device("cpu"),
-            min_eos_step=3,
+        film_distribution = torch.distributions.Categorical(
+            logits=torch.tensor([2.0, 0.0])
         )
-        forward_output = model.forward(
-            rta_targets=torch.zeros((1, 4, 3), dtype=torch.float32),
-            current_materials=torch.tensor([[1, air_material_idx]], dtype=torch.long),
-            current_thicknesses=torch.zeros((1, 2), dtype=torch.float32),
-            action_mask=action_mask,
+        substrate_distribution = torch.distributions.Categorical(
+            logits=torch.tensor([0.0, 2.0, 0.0])
         )
-        logits = forward_output.material_logits[:, -1, :]
-        _, probs, entropy_mat = model._compute_material_distribution_stats(logits)
-        thickness_token_mask = model._build_thickness_token_mask(
-            step_idx=1, shape=probs.shape, device=probs.device, dtype=probs.dtype
+        thickness_entropy = torch.distributions.Beta(2.0, 2.0).entropy()
+        torch.testing.assert_close(
+            entropy_finite_layer, film_distribution.entropy() + thickness_entropy
         )
-        thickness_entropy = model._compute_expected_thickness_entropy(
-            thickness_mu_all=forward_output.thickness_mu[:, -1, :],
-            thickness_kappa_all=forward_output.thickness_kappa[:, -1, :],
-            probs=probs,
-            thickness_token_mask=thickness_token_mask,
-        )
-        expected_finite_entropy = entropy_mat + thickness_entropy
-        self.assertTrue(
-            torch.allclose(entropy_finite_layer, expected_finite_entropy.squeeze(0))
-        )
-        self.assertTrue(torch.allclose(entropy_substrate, entropy_mat.squeeze(0)))
+        torch.testing.assert_close(entropy_substrate, substrate_distribution.entropy())
         self.assertEqual(float(output.thicknesses[0, 0, 2]), 0.0)
         self.assertGreater(float(output.thicknesses_state[0, 0, 2]), 0.0)
         self.assertEqual(float(output.log_prob_thick[0, 0, 2]), 0.0)
         self.assertTrue(torch.isfinite(output.log_prob_thick_state[0, 0, 2]))
-        expected_state_entropy = entropy_mat + thickness_entropy
-        self.assertTrue(
-            torch.allclose(
-                output.entropy_state[0, 0, 2],
-                expected_state_entropy.squeeze(0),
-                atol=1e-5,
-            )
+        torch.testing.assert_close(
+            output.entropy_state[0, 0, 2],
+            substrate_distribution.entropy() + thickness_entropy,
         )
 
 
@@ -1396,7 +1384,8 @@ class TestTransformerInverseDesignerDecodeNumerics(unittest.TestCase):
         self.assertTrue(torch.allclose(output.entropy[0, 0, 0], torch.tensor(0.0)))
 
         step1_logits = torch.tensor(
-            [-torch.inf, -torch.inf, -torch.inf, 0.0, 2.0, 0.0], dtype=torch.float32
+            [-torch.inf, -torch.inf, -torch.inf, -torch.inf, 2.0, 0.0],
+            dtype=torch.float32,
         )
         step1_log_probs = torch_functional.log_softmax(step1_logits, dim=-1)
         step1_probs = torch.exp(step1_log_probs)
@@ -1517,17 +1506,10 @@ class TestTransformerInverseDesignerDecodeThicknessIgnoredBeforeEos(unittest.Tes
             ],
             dim=1,
         )
-        action_mask = model._build_action_mask(
-            step_idx=eos_step,
-            batch_size=1,
-            device=rta_targets.device,
-            min_eos_step=3,
-        )
         state_step_output = model.forward(
             rta_targets=rta_targets,
             current_materials=prefix_materials,
             current_thicknesses=prefix_thicknesses_state,
-            action_mask=action_mask,
         )
         state_logits = state_step_output.material_logits[:, -1, :]
         state_log_probs = torch_functional.log_softmax(state_logits, dim=-1)
@@ -1549,7 +1531,6 @@ class TestTransformerInverseDesignerDecodeThicknessIgnoredBeforeEos(unittest.Tes
             rta_targets=rta_targets,
             current_materials=prefix_materials,
             current_thicknesses=prefix_thicknesses_physical,
-            action_mask=action_mask,
         )
         physical_logits = physical_step_output.material_logits[:, -1, :]
         physical_log_probs = torch_functional.log_softmax(physical_logits, dim=-1)

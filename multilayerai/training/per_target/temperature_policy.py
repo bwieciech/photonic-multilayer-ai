@@ -37,12 +37,15 @@ class TemperatureControlledTransformerInverseDesigner(TransformerInverseDesigner
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         output = super().forward(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
             action_mask=action_mask,
+            min_eos_step=min_eos_step,
         )
         return InverseDesignerStepOutput(
             material_logits=output.material_logits / self._material_temperature,
@@ -62,12 +65,15 @@ class TemperatureControlledTransformerInverseDesigner(TransformerInverseDesigner
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         output = super().decode(
             rta_targets=rta_targets,
             greedy=greedy,
             max_steps=max_steps,
             num_samples=num_samples,
+            min_eos_step=min_eos_step,
         )
         self._last_decode_output = output.detach().clone()
         return output

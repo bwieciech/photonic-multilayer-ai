@@ -3,6 +3,7 @@ import os
 import pickle
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
@@ -126,6 +127,49 @@ class TestCheckpointEvaluation(unittest.TestCase):
         self.assertEqual(config.max_eval_batches, 2)
         self.assertEqual(config.activation, "gelu")
         self.assertEqual(config.position_embedding_type, "sinusoidal")
+
+    def test_selected_checkpoint_controls_material_roles_on_a_wider_vocabulary(
+        self,
+    ) -> None:
+        # given
+        config = replace(
+            load_run_configuration(self._run_dir),
+            thin_film_materials=["Si"],
+            substrate_materials=["Ge"],
+        )
+        saved = dict(
+            build_configuration_payload(self._refractive_indices_tmp.name),
+            thin_film_materials=["Ge"],
+            substrate_materials=["Si"],
+        )
+        checkpoint = {
+            "configuration": saved,
+            "model_state_dict": self._build_reference_model().state_dict(),
+        }
+        air = self._dataset.materials_to_indices["Air"]
+        ge = self._dataset.materials_to_indices["Ge"]
+        si = self._dataset.materials_to_indices["Si"]
+        end = self._dataset.end_of_structure_idx
+        tokens = torch.tensor([[self._dataset.start_of_structure_idx, air, ge, si]])
+
+        # when
+        model = build_model_from_checkpoint(
+            config, self._dataset, "unused", torch.device("cpu"), checkpoint=checkpoint
+        )
+        with torch.no_grad():
+            scores = model(
+                torch.as_tensor(self._dataset[0].target_rta).unsqueeze(0),
+                tokens,
+                torch.zeros_like(tokens, dtype=torch.float32),
+            ).material_logits
+
+        # then
+        expected = torch.zeros_like(scores, dtype=torch.bool)
+        expected[0, 0, air] = True
+        expected[0, 1, ge] = True
+        expected[0, 2, [ge, si]] = True
+        expected[0, 3, end] = True
+        torch.testing.assert_close(torch.isfinite(scores), expected)
 
     def test_build_model_rejects_a_changed_material_vocabulary(self):
         from multilayerai.training.per_target.metadata import build_dataset_metadata

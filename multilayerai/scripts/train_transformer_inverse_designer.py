@@ -617,49 +617,11 @@ def apply_load_checkpoint_overrides(
         "refractive_indices_dir": runtime_config.refractive_indices_dir,
         "output_path": runtime_config.output_path,
     }
-    effective_config = replace(
-        checkpoint_config,
-        seed=overrides["seed"],
-        cache_data=overrides["cache_data"],
-        train_batch_size=overrides["train_batch_size"],
-        eval_batch_size=overrides["eval_batch_size"],
-        num_epochs=overrides["num_epochs"],
-        num_workers=overrides["num_workers"],
-        training_method=overrides["training_method"],
-        learning_rate=overrides["learning_rate"],
-        weight_decay=overrides["weight_decay"],
-        max_grad_norm=overrides["max_grad_norm"],
-        invalid_penalty=overrides["invalid_penalty"],
-        unfinished_penalty=overrides["unfinished_penalty"],
-        sft_thickness_loss_weight=overrides["sft_thickness_loss_weight"],
-        ppo_clip_eps=overrides["ppo_clip_eps"],
-        ppo_gamma=overrides["ppo_gamma"],
-        ppo_lambda=overrides["ppo_lambda"],
-        ppo_epochs_per_iter=overrides["ppo_epochs_per_iter"],
-        grpo_epochs_per_iter=overrides["grpo_epochs_per_iter"],
-        ppo_entropy_coef=overrides["ppo_entropy_coef"],
-        ppo_value_coef=overrides["ppo_value_coef"],
-        ppo_target_kl=overrides["ppo_target_kl"],
-        grpo_group_size=overrides["grpo_group_size"],
-        grpo_beta=overrides["grpo_beta"],
-        dpo_beta=overrides["dpo_beta"],
-        dpo_num_candidates=overrides["dpo_num_candidates"],
-        dpo_epochs_per_iter=overrides["dpo_epochs_per_iter"],
-        reward_mode=overrides["reward_mode"],
-        reward_l1_weight=overrides["reward_l1_weight"],
-        reward_shape_weight=overrides["reward_shape_weight"],
-        reward_band_weight=overrides["reward_band_weight"],
-        max_eval_batches=overrides["max_eval_batches"],
-        evaluate_test_on_finish=overrides["evaluate_test_on_finish"],
-        tmm_backend=overrides["tmm_backend"],
-        load_checkpoint_dir=overrides["load_checkpoint_dir"],
-        resume_checkpoint_dir=overrides["resume_checkpoint_dir"],
-        checkpoint_interval_epochs=overrides["checkpoint_interval_epochs"],
-        dataset_path=overrides["dataset_path"],
-        refractive_indices_dir=overrides["refractive_indices_dir"],
-        output_path=overrides["output_path"],
-    )
-    return effective_config, dict(overrides)
+    if runtime_config.thin_film_materials is not None:
+        overrides["thin_film_materials"] = runtime_config.thin_film_materials
+    if runtime_config.substrate_materials is not None:
+        overrides["substrate_materials"] = runtime_config.substrate_materials
+    return replace(checkpoint_config, **overrides), overrides
 
 
 def extract_checkpoint_normalization_stats_or_raise(
@@ -903,6 +865,9 @@ def train_model(
         dataset_type=DatasetType.TRAIN,
         mode=dataset_mode,
     )
+    thin_film_indices, substrate_indices = config.resolve_material_role_indices(
+        train_dataset.materials_to_indices
+    )
     validation_dataset = RTADataset(
         str(config.dataset_path),
         cache_data=config.cache_data,
@@ -991,6 +956,8 @@ def train_model(
         num_encoder_blocks=config.num_encoder_blocks,
         encoder_num_heads=config.encoder_num_heads,
         encoder_ff_hidden_dim=config.encoder_ff_hidden_dim,
+        thin_film_indices=thin_film_indices,
+        substrate_indices=substrate_indices,
     ).to(device)
 
     if checkpoint is not None:

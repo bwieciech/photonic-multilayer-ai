@@ -23,9 +23,6 @@ from multilayerai.utils.tmm import (
     finite_spectrum_mask,
     preprocess_model_outputs_for_tmm,
 )
-from multilayerai.utils.inverse_designer_action_mask import (
-    build_inverse_designer_action_mask,
-)
 
 
 @dataclass(frozen=True)
@@ -322,22 +319,21 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         )
 
         batch_size, seq_len = current_materials.shape
+        action_mask = self._build_action_mask(
+            model, current_materials, dtype=torch.bool
+        )
+        self._validate_teacher_forcing_targets(
+            target_materials, action_mask, model.thin_film_mask, model.substrate_mask
+        )
         step_output = model.forward(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
-            action_mask=None,
+            action_mask=action_mask,
         )
         material_logits = step_output.material_logits
 
-        action_mask = self._build_action_mask(
-            current_materials=current_materials,
-            num_tokens=int(material_logits.shape[-1]),
-            dtype=material_logits.dtype,
-        )
-        masked_logits = material_logits.masked_fill(
-            action_mask.to(material_logits.dtype) == 0, float("-inf")
-        )
+        masked_logits = material_logits.masked_fill(~action_mask, float("-inf"))
         material_nll = torch_functional.cross_entropy(
             masked_logits.reshape(-1, masked_logits.shape[-1]),
             target_materials.reshape(-1),
@@ -388,6 +384,42 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             material_accuracy=material_accuracy,
         )
 
+    def _validate_teacher_forcing_targets(
+        self,
+        target_materials: torch.Tensor,
+        action_mask: torch.Tensor,
+        thin_film_mask: Optional[torch.Tensor],
+        substrate_mask: Optional[torch.Tensor],
+    ) -> None:
+        allowed = action_mask.gather(-1, target_materials.unsqueeze(-1)).squeeze(-1)
+        invalid = ~allowed & (target_materials != self._padding_idx)
+        if not invalid.any():
+            return
+
+        row, step = invalid.nonzero()[0].tolist()
+        tokens = target_materials[row].tolist()
+        for position, token in enumerate(tokens[1:], start=1):
+            if token in (self._end_of_structure_idx, self._padding_idx):
+                break
+            is_substrate = (
+                position + 1 < len(tokens)
+                and tokens[position + 1] == self._end_of_structure_idx
+            )
+            role_mask = substrate_mask if is_substrate else thin_film_mask
+            if (role_mask is not None and not role_mask[token]) or (
+                not is_substrate and token == self._air_material_idx
+            ):
+                role = "substrate" if is_substrate else "thin film"
+                alias = self._indices_to_alias.get(token, token)
+                raise ValueError(
+                    f"SFT batch row {row}, action {position}: material {alias!r} "
+                    f"is not allowed as a {role}."
+                )
+        raise ValueError(
+            f"SFT batch row {row}, action {step}: token {tokens[step]} "
+            "is outside the inverse model's allowed actions."
+        )
+
     def _sanitize_teacher_forcing_thicknesses(
         self,
         current_materials: torch.Tensor,
@@ -435,23 +467,6 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             target_thicknesses,
         )
         return current_thicknesses, target_thicknesses
-
-    def _build_action_mask(
-        self,
-        current_materials: torch.Tensor,
-        num_tokens: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        return build_inverse_designer_action_mask(
-            current_materials=current_materials,
-            num_tokens=num_tokens,
-            padding_idx=self._padding_idx,
-            start_of_structure_idx=self._start_of_structure_idx,
-            end_of_structure_idx=self._end_of_structure_idx,
-            air_material_idx=self._air_material_idx,
-            min_eos_step=self._min_eos_step,
-            dtype=dtype,
-        )
 
     def _build_thickness_mask(self, target_materials: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len = target_materials.shape
@@ -532,10 +547,10 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
                 batch_size = int(rta_targets.shape[0])
                 num_examples += batch_size
 
-                decode_output = model.decode(
+                decode_output = self._decode(
+                    model=model,
                     rta_targets=rta_targets,
                     greedy=True,
-                    max_steps=self._max_steps,
                     num_samples=1,
                 )
 

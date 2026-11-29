@@ -42,6 +42,8 @@ class DummyLogitBiasInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self.material_bias.view(1, 1, -1).expand(
@@ -73,6 +75,8 @@ class DummyLogitBiasInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         raise NotImplementedError
 
@@ -88,6 +92,8 @@ class ThicknessCaptureDPOInverseDesigner(DummyLogitBiasInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         self.seen_sos_thickness = current_thicknesses[:, 0].detach().cpu()
         return super().forward(
@@ -120,6 +126,8 @@ class TokenDependentLikelihoodInverseDesigner(DummyLogitBiasInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         self.seen_rta_targets = rta_targets
         self.seen_current_materials = current_materials
@@ -169,6 +177,8 @@ class DummyTwoCandidateInverseDesigner(DummyLogitBiasInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         if max_steps != int(self._candidates_materials.shape[-1]):
             raise ValueError("Unexpected max_steps in dummy decode.")
@@ -540,7 +550,7 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
             dtype=torch.long,
         )
         loser_materials = torch.tensor(
-            [[air_idx, air_idx, end_of_structure_idx, padding_idx]],
+            [[air_idx, substrate_idx, air_idx, end_of_structure_idx]],
             dtype=torch.long,
         )
         thicknesses_state = torch.tensor([[0.0, 0.6, 0.0, 0.0]], dtype=torch.float32)
@@ -1110,7 +1120,7 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
 
         # when
         action_mask = wrapper._build_action_mask(
-            num_tokens=6,
+            model=model,
             current_materials=torch.empty((2, 0), dtype=torch.long),
         )
 
@@ -1327,11 +1337,12 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
                 - log_beta
             )
 
-        early_partition = sum(math.exp(value) for value in (-0.4, 0.1, 0.7))
+        film_partition = math.exp(0.1) + math.exp(0.7)
+        early_partition = math.exp(-0.4) + film_partition
         late_partition = early_partition + math.exp(1.2)
         row_one_material_log_probability = (
             0.1
-            - math.log(early_partition)
+            - math.log(film_partition)
             + 0.7
             - math.log(early_partition)
             + 0.1
@@ -1344,7 +1355,7 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
         ) + beta_log_probability(normalized_thickness=0.7, mean=0.6, concentration=4.0)
         row_two_material_log_probability = (
             0.7
-            - math.log(early_partition)
+            - math.log(film_partition)
             + 0.1
             - math.log(early_partition)
             + 1.2
@@ -1383,7 +1394,7 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
             [
                 [
                     [1, 0, 0, 0, 0, 0],
-                    [1, 1, 1, 0, 0, 0],
+                    [0, 1, 1, 0, 0, 0],
                     [1, 1, 1, 0, 0, 0],
                     [1, 1, 1, 0, 0, 1],
                     [1, 1, 1, 0, 0, 1],
@@ -1392,6 +1403,9 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
             ],
             dtype=torch.float32,
         ).repeat(3, 1, 1)
+        expected_action_mask[0, 5:, 5] = 0
+        expected_action_mask[1, 4:, 5] = 0
+        expected_action_mask[2, 3:, 5] = 0
 
         # when
         result = wrapper._compute_average_log_likelihood(
@@ -1455,6 +1469,8 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
                 greedy: bool,
                 max_steps: int,
                 num_samples: int = 1,
+                *,
+                min_eos_step: int = 3,
             ) -> InverseDesignerDecodeOutput:
                 batch_size = int(rta_targets.shape[0])
                 materials = torch.zeros((batch_size, max_steps), dtype=torch.long)
@@ -1480,6 +1496,8 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
                 greedy: bool,
                 max_steps: int,
                 num_samples: int = 1,
+                *,
+                min_eos_step: int = 3,
             ) -> InverseDesignerDecodeOutput:
                 batch_size = int(rta_targets.shape[0])
                 materials = (
@@ -1749,6 +1767,7 @@ class TestDPOInverseDesignerTrainingWrapper(unittest.TestCase):
             greedy=False,
             max_steps=4,
             num_samples=2,
+            min_eos_step=3,
         )
         full_mock.assert_called_once_with(
             (1, 2),

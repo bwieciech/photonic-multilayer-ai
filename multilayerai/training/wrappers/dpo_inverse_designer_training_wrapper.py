@@ -16,6 +16,7 @@ from multilayerai.training.simulated_spectrum_scoring import (
 )
 from multilayerai.training.wrappers.abstract_inverse_designer_training_wrapper import (
     AbstractInverseDesignerTrainingWrapper,
+    validate_reference_material_roles,
     EvaluationOutput,
     TrainingEpochOutput,
     TrainingStepOutput,
@@ -24,9 +25,6 @@ from multilayerai.tmm_vectorized.differentiable_tmm import validate_tmm_backend
 from multilayerai.utils.tmm import (
     compute_rta_norm,
     preprocess_model_outputs_for_tmm,
-)
-from multilayerai.utils.inverse_designer_action_mask import (
-    build_inverse_designer_action_mask,
 )
 
 
@@ -306,6 +304,7 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
     def _dpo_update(
         self, model: AbstractInverseDesigner, pairs: DPOPreferencePairs
     ) -> DPOTrainingStats:
+        validate_reference_material_roles(model, self._reference_model)
         losses: List[float] = []
         g_values: List[torch.Tensor] = []
         empirical_kls: List[torch.Tensor] = []
@@ -417,10 +416,10 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         device = self._resolve_model_device(model)
         model.eval()
         with torch.no_grad():
-            decode_output = model.decode(
+            decode_output = self._decode(
+                model=model,
                 rta_targets=rta_targets,
                 greedy=False,
-                max_steps=self._max_steps,
                 num_samples=self._num_candidates,
             )
 
@@ -571,7 +570,6 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         batch_size, seq_len = action_materials.shape
         if seq_len == 0:
             return action_thicknesses_state.sum(dim=1)
-        num_tokens = self._end_of_structure_idx + 1
 
         mask_valid = action_materials != self._padding_idx
         current_materials = torch.cat(
@@ -595,8 +593,8 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             dim=1,
         )
         action_mask = self._build_action_mask(
+            model=model,
             current_materials=current_materials,
-            num_tokens=num_tokens,
         )
 
         step_output = model.forward(
@@ -650,22 +648,6 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             log_prob_sum[valid_rows] / lengths[valid_rows]
         )
         return average_log_likelihood
-
-    def _build_action_mask(
-        self,
-        current_materials: torch.Tensor,
-        num_tokens: int,
-    ) -> torch.Tensor:
-        return build_inverse_designer_action_mask(
-            current_materials=current_materials,
-            num_tokens=num_tokens,
-            padding_idx=self._padding_idx,
-            start_of_structure_idx=self._start_of_structure_idx,
-            end_of_structure_idx=self._end_of_structure_idx,
-            air_material_idx=self._air_material_idx,
-            min_eos_step=self._min_eos_step,
-            dtype=torch.float32,
-        )
 
     def _build_thickness_mask(
         self, action_materials: torch.Tensor, mask_valid: torch.Tensor
@@ -751,10 +733,10 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
                 batch_size = int(rta_targets.shape[0])
                 num_examples += batch_size
 
-                decode_output = model.decode(
+                decode_output = self._decode(
+                    model=model,
                     rta_targets=rta_targets,
                     greedy=True,
-                    max_steps=self._max_steps,
                     num_samples=1,
                 )
                 materials = decode_output.materials[:, 0, :]

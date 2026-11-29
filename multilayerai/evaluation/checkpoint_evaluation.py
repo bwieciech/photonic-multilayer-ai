@@ -1,6 +1,7 @@
 import json
 import os
 import warnings
+from dataclasses import replace
 from typing import Any, Mapping, Optional
 
 import torch
@@ -93,6 +94,16 @@ def build_model_from_state(
             RuntimeWarning,
             stacklevel=2,
         )
+    saved = checkpoint.get("configuration")
+    if saved is not None:
+        config = replace(
+            config,
+            thin_film_materials=saved.get("thin_film_materials"),
+            substrate_materials=saved.get("substrate_materials"),
+        )
+    thin_film_indices, substrate_indices = config.resolve_material_role_indices(
+        dataset.materials_to_indices
+    )
     model = TransformerInverseDesigner(
         num_tokens=dataset.num_tokens,
         embedding_size=config.embedding_size,
@@ -119,6 +130,8 @@ def build_model_from_state(
         num_encoder_blocks=config.num_encoder_blocks,
         encoder_num_heads=config.encoder_num_heads,
         encoder_ff_hidden_dim=config.encoder_ff_hidden_dim,
+        thin_film_indices=thin_film_indices,
+        substrate_indices=substrate_indices,
     ).to(device)
     model.load_state_dict(normalize_state_dict_keys(checkpoint["model_state_dict"]))
     model.eval()

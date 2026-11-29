@@ -73,7 +73,7 @@ that order. For embedding width `D` and `K` frequencies, a linear layer maps the
 channels to `D`, followed by the configured activation and position encoding.
 
 The incident Air, a later Air substrate, and sequence markers use only their material and role embeddings.
-A non-Air material receives the layer role while decoding because its substrate status becomes known when EOS follows.
+Non-Air tokens use the layer embedding while decoding. EOS marks the preceding material as the substrate.
 
 The `activation` setting controls the token projection in the inverse designer.
 It also controls the task output heads in both models and the standard Transformer's feed-forward blocks.
@@ -104,6 +104,29 @@ identifies both the training and evaluation settings. Use `--decode stochastic -
 For SFT validation, loss and accuracy are averaged over valid tokens. When invalid or unfinished designs carry
 penalties, each evaluated design contributes once to the checkpoint-selection reward. The separate `spectrum_l1_mean`
 measures only finite simulated spectra.
+
+### Choose materials for coatings and substrates
+
+Edit `thin_film_materials` and `substrate_materials` in [static.json](configs/datasets/static.json)
+to choose what the generator samples. Edit the same fields in [sft.json](configs/runs/sft.json) to
+choose which structures the inverse designer can propose. The two files are independent. For example,
+you can generate spectra on seven substrates and train a designer to reproduce those spectra on Si alone.
+Supervised training requires the labeled layers and substrates to be allowed by the model. PPO, GRPO, and
+DPO use target spectra and can search a different set of structures.
+
+Use exact material aliases from the downloaded filenames. The examples allow 15 deposited films and seven
+physical substrates. `LZOS%20K108` is the alias for K108 glass, which is included as a substrate.
+Add `Al` to the substrate list for aluminum mirror bodies, or `Air` for a free-standing stack.
+The incident medium is always Air. A material can appear in both lists. When specifying a film list,
+set `num_materials_lo` and `num_materials_hi` within its size. The dataset keeps IDs for all available
+materials, including those outside both lists.
+Each alias still selects one refractive-index table in either role. For example, a sapphire substrate and
+a sputtered alumina film can use separate aliases and CSVs when their optical constants differ.
+
+For a new dataset or model, omitting a field or setting it to `null` allows every eligible material in
+that role. An empty list is an error. Evaluation, per-target fine-tuning, and resume use the checkpoint's
+model lists. A weights-only training run using `load_checkpoint_dir` can replace either saved list by
+supplying a new list for that role.
 
 ## Design a stack for your own spectrum
 

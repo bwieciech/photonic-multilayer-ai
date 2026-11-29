@@ -342,6 +342,41 @@ class TestEpochProgress(unittest.TestCase):
             torch.testing.assert_close(actual["optimizer_state_dict"], expected["optimizer_state_dict"], rtol=0, atol=0)
 
 
+class TestCheckpointMaterialRoles(unittest.TestCase):
+    def test_resume_restores_both_roles_and_weight_loading_can_replace_either(
+        self,
+    ) -> None:
+        # given
+        saved = TransformerInverseDesignerTrainingConfiguration(
+            "source.hdf5",
+            "indices",
+            "runs",
+            thin_film_materials=["Ag"],
+            substrate_materials=["Si"],
+        )
+        for films, substrates in ((["Au"], None), (None, ["Ge"])):
+            with self.subTest(films=films, substrates=substrates):
+                runtime = replace(
+                    saved, thin_film_materials=films, substrate_materials=substrates
+                )
+                # when
+                resumed, _ = train_transformer_inverse_designer.apply_resume_overrides(
+                    saved, runtime
+                )
+                initialized, _ = (
+                    train_transformer_inverse_designer.apply_load_checkpoint_overrides(
+                        {}, saved, runtime
+                    )
+                )
+                # then
+                self.assertEqual(
+                    (resumed.thin_film_materials, resumed.substrate_materials),
+                    (["Ag"], ["Si"]),
+                )
+                self.assertEqual(initialized.thin_film_materials, films or ["Ag"])
+                self.assertEqual(initialized.substrate_materials, substrates or ["Si"])
+
+
 class TestResumedBestCheckpoint(unittest.TestCase):
     def test_legacy_reward_migration_only_resets_incompatible_scores(self):
         config = TransformerInverseDesignerTrainingConfiguration(

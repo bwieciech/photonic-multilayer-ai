@@ -65,7 +65,7 @@ class LayerTokenEmbedding(nn.Module):
     def layer_roles(self, materials: Tensor) -> Tensor:
         positions = torch.arange(materials.size(1), device=materials.device)
         roles = torch.full_like(materials, LayerRole.LAYER)
-        # Later Air forces EOS. Any non-Air layer can still be followed by another layer.
+        # Non-Air tokens share a causal embedding whether or not EOS follows.
         is_air = materials == self.air_material_idx
         roles = roles.masked_fill(is_air & (positions == 1), LayerRole.INCIDENT)
         roles = roles.masked_fill(is_air & (positions >= 2), LayerRole.SUBSTRATE)

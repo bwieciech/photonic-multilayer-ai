@@ -53,6 +53,8 @@ class DummyConstantPolicyInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self.material_bias.view(1, 1, -1).expand(
@@ -78,6 +80,8 @@ class DummyConstantPolicyInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         raise NotImplementedError
 
@@ -93,6 +97,8 @@ class ThicknessCaptureGRPOInverseDesigner(DummyConstantPolicyInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         self.seen_sos_thickness = current_thicknesses[:, 0].detach().cpu()
         return super().forward(
@@ -128,6 +134,8 @@ class DummyFixedTrajectoryInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self._material_bias.view(1, 1, -1).expand(
@@ -161,6 +169,8 @@ class DummyFixedTrajectoryInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         batch_size = int(rta_targets.shape[0])
         max_steps = int(max_steps)
@@ -216,6 +226,8 @@ class DummyInvalidDecodeInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, seq_len = current_materials.shape
         material_logits = self._bias.view(1, 1, -1).expand(batch_size, seq_len, -1)
@@ -247,6 +259,8 @@ class DummyInvalidDecodeInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         batch_size = int(rta_targets.shape[0])
         max_steps = int(max_steps)
@@ -1092,7 +1106,7 @@ class TestGRPOInverseDesignerTrainingWrapper(unittest.TestCase):
             device=device,
         )
         action_mask = wrapper._build_action_mask(
-            num_tokens=num_tokens,
+            model=current,
             current_materials=torch.zeros((1, 2), dtype=torch.long, device=device),
             dtype=torch.float32,
         )
@@ -1228,16 +1242,16 @@ class TestGRPOInverseDesignerTrainingWrapper(unittest.TestCase):
             num_tokens=num_tokens,
             padding_idx=3,
             end_of_structure_idx=5,
-            material_sequence=torch.tensor([0, 0, 0, 5], dtype=torch.long),
-            thickness_sequence=torch.tensor([0.0, 0.0, 0.0, 0.0], dtype=torch.float32),
+            material_sequence=torch.tensor([0, 1, 0, 5], dtype=torch.long),
+            thickness_sequence=torch.tensor([0.0, 0.2, 0.0, 0.0], dtype=torch.float32),
         )
         reference = copy.deepcopy(current).eval()
         optimizer = torch.optim.Adam(current.parameters(), lr=1e-3)
         wrapper = GRPOInverseDesignerTrainingWrapper(
             optimizer=optimizer,
             reference_model=reference,
-            indices_to_alias={0: "Air"},
-            refractive_indices_by_alias={"Air": lambda wl: 1.0},
+            indices_to_alias={0: "Air", 1: "Film"},
+            refractive_indices_by_alias={"Air": lambda wl: 1.0, "Film": lambda wl: 1.4},
             wavelengths_um=[1.0],
             t_min_um=0.01,
             t_max_um=0.5,
@@ -1479,7 +1493,7 @@ class TestGRPOInverseDesignerTrainingWrapper(unittest.TestCase):
 
         # when
         action_mask = wrapper._build_action_mask(
-            num_tokens=5,
+            model=model,
             current_materials=torch.empty((2, 0), dtype=torch.long),
             dtype=torch.float32,
         )

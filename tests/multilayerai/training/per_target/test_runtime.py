@@ -221,6 +221,8 @@ class TestFineTuningRuntime(unittest.TestCase):
             num_encoder_blocks=2,
             encoder_num_heads=2,
             encoder_ff_hidden_dim=48,
+            thin_film_materials=["Ge"],
+            substrate_materials=["Si"],
         )
         model_state_dict = {
             "rta_mean": torch.zeros(3),
@@ -237,6 +239,10 @@ class TestFineTuningRuntime(unittest.TestCase):
 
         # then
         expected_constructor_fields = {
+            "num_wavelengths": dataset.num_wavelengths,
+            "max_seq_len": configuration.max_seq_len,
+            "thin_film_indices": [dataset.materials_to_indices["Ge"]],
+            "substrate_indices": [dataset.materials_to_indices["Si"]],
             "padding_token_idx": dataset.padding_idx,
             "start_of_structure_token_idx": dataset.start_of_structure_idx,
             "end_of_structure_idx": dataset.end_of_structure_idx,

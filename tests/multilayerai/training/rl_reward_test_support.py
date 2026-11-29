@@ -43,6 +43,8 @@ class FixedValidationInverseDesigner(AbstractInverseDesigner):
         current_materials: torch.Tensor,
         current_thicknesses: torch.Tensor,
         action_mask: Optional[torch.Tensor] = None,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerStepOutput:
         batch_size, sequence_length = current_materials.shape
         material_logits = self.material_bias.view(1, 1, -1).expand(
@@ -66,6 +68,8 @@ class FixedValidationInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         max_steps: int,
         num_samples: int = 1,
+        *,
+        min_eos_step: int = 3,
     ) -> InverseDesignerDecodeOutput:
         batch_size = int(rta_targets.shape[0])
         materials = self._materials_by_example[:batch_size].to(rta_targets.device)
