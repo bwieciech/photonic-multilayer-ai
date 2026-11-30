@@ -1,4 +1,5 @@
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 import faiss
@@ -131,6 +132,92 @@ class TestSpectrumSimilarityFilter(unittest.TestCase):
         for cutoff, expected in ((0.6, False), (np.nextafter(0.6, 1.0), True)):
             filter_ = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), cutoff)
             self.assertEqual(filter_.accept_group(rows), expected)
+
+    def test_normalization_zeros_only_entries_that_are_subnormal_after_division(
+        self,
+    ) -> None:
+        # given
+        tiny = np.finfo(np.float32).tiny
+        spectra = np.array(
+            [[2, tiny, -tiny, 2 * tiny, -2 * tiny], [0, 0, -tiny / 2, 0, 0]],
+            dtype=np.float32,
+        )
+        spectra.setflags(write=False)
+
+        # when
+        vectors = normalize_spectra(spectra)
+
+        # then
+        self.assertEqual(vectors.dtype, np.float32)
+        np.testing.assert_array_equal(
+            vectors, [[1, 0, 0, tiny, -tiny], [0, 0, -1, 0, 0]]
+        )
+
+    def test_subnormal_cosines_match_float64_for_batch_group_and_indexed_decisions(
+        self,
+    ) -> None:
+        # given
+        tiny = np.finfo(np.float32).tiny
+        subnormal = tiny / 4
+        for coordinate in (-2 * subnormal, -subnormal, -subnormal / 2):
+            with self.subTest(coordinate=coordinate):
+                pair = np.array(
+                    [[1, subnormal, 0], [coordinate, 1, tiny]], dtype=np.float32
+                )
+                pair.setflags(write=False)
+                left, right = pair.astype(np.float64)
+                cosine = (left @ right) / (np.linalg.norm(left) * np.linalg.norm(right))
+                match = cosine > 0
+
+                # when / then
+                with closing(
+                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
+                ) as batch:
+                    np.testing.assert_array_equal(batch.accept(pair), [True, not match])
+                with closing(
+                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
+                ) as group:
+                    self.assertEqual(group.accept_group(pair), not match)
+                with closing(
+                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
+                ) as indexed:
+                    indexed.add_references(pair[:1])
+                    np.testing.assert_array_equal(indexed.matches(pair[1:]), [match])
+                    np.testing.assert_array_equal(
+                        indexed.matches_normalized(pair[1:]), [match]
+                    )
+
+    def test_external_normalized_query_is_cleaned_for_search_and_range_search(
+        self,
+    ) -> None:
+        # given
+        tiny = np.finfo(np.float32).tiny
+        # The third coordinate rounds up to the smallest normal float32.
+        rounds_to_tiny = np.nextafter(np.float64(tiny), 0.0)
+        query = np.array([[1, -tiny / 2, rounds_to_tiny]], dtype=np.float64)
+        query.setflags(write=False)
+        index = faiss.IndexFlatIP(3)
+        with closing(SpectrumSimilarityFilter(index, 0)) as similarity:
+            similarity.add_references(np.array([[0, 1, 0]], dtype=np.float32))
+
+            # when
+            with (
+                patch.object(index, "search", wraps=index.search) as search,
+                patch.object(
+                    index, "range_search", wraps=index.range_search
+                ) as range_search,
+            ):
+                matches = similarity.matches_normalized(query)
+
+        # then
+        np.testing.assert_array_equal(matches, [False])
+        for operation in (search, range_search):
+            operation.assert_called_once()
+            np.testing.assert_array_equal(
+                operation.call_args.args[0],
+                np.array([[1, 0, tiny]], dtype=np.float32),
+                strict=True,
+            )
 
     def test_nonzero_signals_straddle_zero_cutoff_for_orthogonal_and_faintly_overlapping_spectra(
         self,

@@ -5,6 +5,8 @@ import faiss
 import numpy as np
 from numpy.typing import NDArray
 
+from multilayerai.utils.math import without_float32_subnormals
+
 
 class RawSpectrumStore:
     def __init__(self, index: faiss.IndexFlatIP) -> None:
@@ -27,7 +29,7 @@ class RawSpectrumStore:
         self.view = None
         self.file.seek(self.count * self.index.d * raw.dtype.itemsize)
         self.file.write(np.ascontiguousarray(raw).data)
-        self.index.add(vectors)
+        self.index.add(without_float32_subnormals(vectors))
         self.count += len(raw)
 
     def _stored(self, indices: NDArray[np.int64]) -> NDArray[np.float32]:

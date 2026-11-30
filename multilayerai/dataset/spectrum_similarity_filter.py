@@ -6,6 +6,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from multilayerai.dataset.raw_spectrum_store import RawSpectrumStore
+from multilayerai.utils.math import without_float32_subnormals
 
 
 COMPARISON_BLOCK_SIZE = 512
@@ -23,7 +24,9 @@ def normalize_spectra(spectra: NDArray[np.floating]) -> NDArray[np.float32]:
         raise ValueError("Spectrum similarity requires finite R/T/A values.")
     squared_norms = np.einsum("ij,ij->i", raw, raw, dtype=np.float64)
     norms = np.sqrt(squared_norms)[:, None]
-    return np.divide(raw, norms, out=np.zeros_like(raw), where=norms != 0)
+    vectors = np.divide(raw, norms, out=np.zeros_like(raw), where=norms != 0)
+    # Subnormal components slow FAISS inner products. Refinement uses the raw spectra.
+    return without_float32_subnormals(vectors)
 
 
 def _integer_coordinates(vector: NDArray[np.float32]) -> list[int]:
@@ -59,7 +62,7 @@ class SpectrumSimilarityFilter:
         return self._matches(normalize_spectra(raw), raw)
 
     def matches_normalized(self, vectors: NDArray[np.float32]) -> NDArray[np.bool_]:
-        return self._matches(vectors, vectors)
+        return self._matches(without_float32_subnormals(vectors), vectors)
 
     def _matches(
         self, vectors: NDArray[np.float32], raw: NDArray[np.float32]
