@@ -5,107 +5,52 @@
 Given a target reflectance, transmittance, and absorptance (R/T/A) spectrum, the inverse designer proposes a sequence of
 materials and layer thicknesses. A transfer-matrix method (TMM) computes the spectrum of each proposed stack.
 Researchers can train a transformer on simulated structures, fine-tune it with simulator feedback, and evaluate new
-designs against their target spectra. A separate forward model learns to predict spectra directly from structures.
+designs against their target spectra.
 
 ## Run a first experiment
 
-From a checkout, create a Python 3.12 environment and install the package. The dependencies are listed in
-[pyproject.toml](pyproject.toml). PyTorch uses CUDA for training when available.
+### Install the package
+
+From the repository root, create a virtual environment and install the package. The dependencies are listed in
+[pyproject.toml](pyproject.toml).
 
 ```bash
-python3.12 -m venv .venv
+python -m venv .venv
 source .venv/bin/activate
 python -m pip install .
-multilayer-download-indices --output-dir data/refractive_indices
-multilayer-generate-static --config-path configs/datasets/static.json
-multilayer-train --config-path configs/runs/sft.json
 ```
 
-The static configuration requests 1,048,576 training stacks, 262,144 validation stacks, and 262,144 test stacks with
-2–20 finite layers. It simulates each stack at normal incidence on a 111-point grid from 3 to 14 µm. The supervised
-fine-tuning (SFT) example trains for one epoch.
-Set `cache_data` to `false` in the training configuration to read samples from disk when the full dataset exceeds
-available memory. Paths in configuration files are relative to the working directory. The examples write datasets under
-`data/` and training runs under `runs/`.
+Paths in configuration files are relative to the working directory. The examples write datasets under `data/` and
+training runs under `runs/`.
+
+### Generate the static dataset
+
+The default static configuration simulates stacks with 2–20 finite layers at normal incidence on a 111-point wavelength
+grid from 3 to 14 µm. Download the refractive-index data, then generate the dataset.
+
+```bash
+multilayer-download-indices --output-dir data/refractive_indices
+multilayer-generate-static --config-path configs/datasets/static.json
+```
+
+#### Spectrum filtering and layer counts
 
 The generator compares each candidate's flattened R/T/A spectrum with every previously accepted spectrum, across
 all layer counts and splits, including earlier acceptances in the current batch. It rejects a candidate when its
 closest neighbor has cosine similarity strictly above `closest_neighbor_threshold` (default `0.995`). Equality passes.
-Set the threshold to `null` to disable filtering. Remove the retired `max_num_neighbors_above_threshold` field from
-older generation configs. A strict threshold can exhaust the distinct spectra available for a requested quota.
+Set the threshold to `null` to disable filtering. A strict threshold can exhaust the distinct spectra available for a
+requested quota.
 While filtering, the generator retains the original float32 spectra in a temporary file to resolve comparisons
-close to the cutoff. Allow 12 bytes per wavelength per accepted row in temporary disk space, in addition to the
-in-memory nearest-neighbor index. At 111 wavelengths and 1,572,864 accepted rows this is about 1.95 GiB of temporary
-disk space.
+close to the cutoff.
 
-`num_test_structures` sets the TEST size and defaults to zero for older configs. Each split draws its layer-count
-histogram uniformly over the configured range. For exact counts, set `layer_counts_by_split`, for example
-`{"TEST": {"2": 16, "3": 16}}` when `num_test_structures` is 32. Split labels are shuffled without replacement within
-each layer count. The HDF5 file records the realized quotas, seed, threshold, and dataset ID. Generate a fresh static file
-and rebuild derived targets to obtain a new holdout. Existing two-split HDF5 files remain readable.
+The static configuration sets exact quotas for each finite-layer count in `layer_counts_by_split`. The quotas for
+`TRAIN`, `VALIDATION`, and `TEST` must sum to `num_training_structures`, `num_validation_structures`, and
+`num_test_structures`, respectively. If you omit a split from the mapping, the generator samples its layer counts
+uniformly over the configured range. Split labels are shuffled without replacement within each layer count.
+The HDF5 file records the realized quotas, seed, threshold, and dataset ID. To create a different holdout, change
+`random_seed`, generate a new static file, and rebuild its derived targets.
 
-The inverse designer and forward predictor use a standard Transformer by default. Set `"is_fanformer": true` in
-either training JSON to use FANFormer. Each attention block maps its input to cosine, sine, and affine features
-before projecting queries, keys, and values. The inverse designer applies the same map to its decoder queries
-and spectral context in cross-attention. FANFormer uses pre-layer normalization and SwiGLU in every block.
-Each SwiGLU branch uses the configured feed-forward hidden width. [FANFormer architecture, Section 3](https://arxiv.org/pdf/2502.21309#page=4)
-
-The default `fan_p_ratio` is 0.25. For an embedding of width 128, this gives 32 cosine, 32 sine, and 64 affine
-features. A custom ratio can be at most 0.5 and must allocate at least one feature per trigonometric branch
-after rounding down.
-
-Both models default to `"position_embedding_type": "rope"` in the training JSON. RoPE rotates adjacent pairs
-of query and key channels in each attention head. An odd-width head passes its last channel through.
-The inverse decoder's cross-attention indexes queries by layer-sequence position and keys by wavelength-bin
-position, each starting at zero. [RoFormer, Section 3.2](https://arxiv.org/pdf/2104.09864#page=5)
-
-Both models also accept `"learned_absolute"` and `"sinusoidal"`. The former learns a vector for each position,
-and the latter adds fixed sine and cosine vectors. The inverse designer indexes wavelength bins and decoder
-steps separately. Parallel forward predictors learn separate tables in learned mode and share the fixed
-sinusoidal table. Resuming with the field omitted uses the checkpoint's saved encoding.
-
-The inverse decoder normalizes layer thickness in µm to the interval from 0 to 1 using `t_min_um` and `t_max_um`.
-It retains the normalized thickness and adds one sine/cosine pair per frequency. Set `num_thickness_frequencies` in
-the inverse training JSON to choose the number of frequencies (1 to 126). The default of 8 gives 17 features,
-with frequencies doubling from 1 to 128 cycles across the thickness range. Each material learns a scale for each
-thickness feature. The decoder concatenates the material embedding, role embedding, and scaled Fourier features in
-that order. For embedding width `D` and `K` frequencies, a linear layer maps the resulting `2 * D + 2 * K + 1`
-channels to `D`, followed by the configured activation and position encoding.
-
-The incident Air, a later Air substrate, and sequence markers use only their material and role embeddings.
-Non-Air tokens use the layer embedding while decoding. EOS marks the preceding material as the substrate.
-
-The `activation` setting controls the token projection in the inverse designer.
-It also controls the task output heads in both models and the standard Transformer's feed-forward blocks.
-It defaults to `gelu` and also accepts `relu`, `sigmoid`, or `tanh`.
-
-Both trainers evaluate VALIDATION after each epoch. The inverse trainer selects the greatest validation reward.
-The forward trainer selects the lowest validation MSE for each model depth. `checkpoint.pth` holds resumable training
-state and `best_checkpoint.pth` contains the selected weights. At the epoch limit or after forward early stopping,
-the trainer evaluates the full nonempty TEST split and writes `test_metrics.json` when validation has selected
-available weights with a finite score. The inverse trainer's
-`max_eval_batches` cap applies to routine validation. Training on a legacy dataset without TEST skips final evaluation.
-
-For hyperparameter sweeps or intermediate training stages, set `evaluate_test_on_finish` to `false`. Select the run
-using VALIDATION. To run the trainer's final TEST protocol later, resume the selected run with
-`evaluate_test_on_finish` set to `true` and the same epoch limit. To evaluate an inverse model with the common L1
-checkpoint evaluator, replace `<run-id>` below with the run directory.
-
-```bash
-RUN_DIR="runs/sft/<run-id>"
-multilayer-evaluate --run-dir "$RUN_DIR" --dataset-path data/static/dataset.hdf5 \
-    --split TEST --checkpoint-filename best_checkpoint.pth --output runs/evaluation.json
-```
-
-The JSON records the decoding mode, reward, and diagnostics. For comparisons across training objectives, checkpoint
-evaluation uses the vectorized TMM and unshaped L1 reward with the recorded invalid and unfinished penalties. The report
-identifies both the training and evaluation settings. Use `--decode stochastic --seed 42` to evaluate sampled designs.
-
-For SFT validation, loss and accuracy are averaged over valid tokens. When invalid or unfinished designs carry
-penalties, each evaluated design contributes once to the checkpoint-selection reward. The separate `spectrum_l1_mean`
-measures only finite simulated spectra.
-
-### Choose materials for coatings and substrates
+#### Choose materials for coatings and substrates
 
 Edit `thin_film_materials` and `substrate_materials` in [static.json](configs/datasets/static.json)
 to choose what the generator samples. Edit the same fields in [sft.json](configs/runs/sft.json) to
@@ -128,6 +73,86 @@ that role. An empty list is an error. Evaluation, per-target fine-tuning, and re
 model lists. A weights-only training run using `load_checkpoint_dir` can replace either saved list by
 supplying a new list for that role.
 
+### Train the inverse designer
+
+The supervised fine-tuning (SFT) example trains for one epoch. For a full experiment, adjust `num_epochs` in
+[sft.json](configs/runs/sft.json). Set `cache_data` to `false` in the same file to read samples from disk when the
+dataset exceeds available memory. PyTorch uses CUDA for training when available.
+
+```bash
+multilayer-train --config-path configs/runs/sft.json
+```
+
+#### Attention and feed-forward blocks
+
+The inverse designer and forward predictor use a standard Transformer by default. Set `"is_fanformer": true` in
+either training JSON to use FANFormer. Each FANFormer attention block maps its inputs to cosine, sine, and affine
+features before projecting queries, keys, and values. In the inverse designer, FANFormer cross-attention applies
+the same map to the decoder queries and the spectral context.
+
+The default `fan_p_ratio` is 0.25. For an embedding of width 128, this gives 32 cosine, 32 sine, and 64 affine
+features. A custom ratio can be at most 0.5 and must allocate at least one feature per trigonometric branch
+after rounding down.
+
+FANFormer uses pre-layer normalization and SwiGLU feed-forward blocks. The gate activation is always SiLU.
+The gate and value branches each have the configured feed-forward hidden width. [FANFormer architecture, Section 3](https://arxiv.org/pdf/2502.21309#page=4)
+
+In both architectures, `activation` sets the nonlinearity in the inverse designer's token projection and in both
+models' output heads. The standard Transformer's feed-forward blocks also use this setting.
+The choices are `gelu` (the default), `relu`, `sigmoid`, and `tanh`.
+
+#### Position encoding
+
+Both models default to `"position_embedding_type": "rope"` in the training JSON. RoPE rotates adjacent pairs
+of query and key channels in each attention head. An odd-width head passes its last channel through.
+The inverse decoder's cross-attention indexes queries by layer-sequence position and keys by wavelength-bin
+position, each starting at zero. [RoFormer, Section 3.2](https://arxiv.org/pdf/2104.09864#page=5)
+
+Both models also accept `"learned_absolute"` and `"sinusoidal"`. The former learns a vector for each position,
+and the latter adds fixed sine and cosine vectors. The inverse designer indexes wavelength bins and decoder
+steps separately. Parallel forward predictors learn separate tables in learned mode and share the fixed
+sinusoidal table. Resuming with the field omitted uses the checkpoint's saved encoding.
+
+#### Layer embeddings
+
+The inverse decoder normalizes layer thickness in µm to the interval from 0 to 1 using `t_min_um` and `t_max_um`.
+It retains the normalized thickness and adds one sine/cosine pair per frequency. Set `num_thickness_frequencies` in
+the inverse training JSON to choose the number of frequencies (1 to 126). The default of 8 gives 17 features,
+with frequencies doubling from 1 to 128 cycles across the thickness range. Each material learns a scale for each
+thickness feature. The decoder concatenates the material embedding, role embedding, and scaled Fourier features in
+that order. For embedding width `D` and `K` frequencies, a linear layer maps the resulting `2 * D + 2 * K + 1`
+channels to `D`, followed by the configured activation and position encoding.
+
+The incident Air, a later Air substrate, and sequence markers use only their material and role embeddings.
+Non-Air tokens use the layer embedding while decoding. EOS marks the preceding material as the substrate.
+
+### Evaluate a checkpoint
+
+Both trainers evaluate VALIDATION after each epoch. The inverse trainer selects the greatest validation reward.
+The forward trainer selects the lowest validation MSE for each model depth. `checkpoint.pth` holds resumable training
+state and `best_checkpoint.pth` contains the selected weights. At the epoch limit or after forward early stopping,
+the trainer evaluates the full nonempty TEST split and writes `test_metrics.json` when validation has selected
+available weights with a finite score. The inverse trainer's `max_eval_batches` cap applies to routine validation.
+
+For hyperparameter sweeps or intermediate training stages, set `evaluate_test_on_finish` to `false`. Select the run
+using VALIDATION. To run the trainer's final TEST protocol later, resume the selected run with
+`evaluate_test_on_finish` set to `true` and the same epoch limit. To evaluate an inverse model with the common L1
+checkpoint evaluator, replace `<run-id>` below with the run directory.
+
+```bash
+RUN_DIR="runs/sft/<run-id>"
+multilayer-evaluate --run-dir "$RUN_DIR" --dataset-path data/static/dataset.hdf5 \
+    --split TEST --checkpoint-filename best_checkpoint.pth --output runs/evaluation.json
+```
+
+The JSON records the decoding mode, reward, and diagnostics. For comparisons across training objectives, checkpoint
+evaluation uses the vectorized TMM and unshaped L1 reward with the recorded invalid and unfinished penalties. The report
+identifies both the training and evaluation settings. Use `--decode stochastic --seed 42` to evaluate sampled designs.
+
+For SFT validation, loss and accuracy are averaged over valid tokens. When invalid or unfinished designs carry
+penalties, each evaluated design contributes once to the checkpoint-selection reward. The separate `spectrum_l1_mean`
+measures only finite simulated spectra.
+
 ## Design a stack for your own spectrum
 
 Supply a CSV with header `wavelength_um,R,T,A` and one row per wavelength on the checkpoint's training grid, in the same
@@ -149,16 +174,33 @@ complete, finite design.
 ## Train with simulator feedback
 
 PPO, GRPO, and DPO can use the spectra in `data/static/dataset.hdf5` directly. To include synthetic targets, generate
-a target-only HDF5 dataset using the static dataset's material vocabulary and wavelength grid. The
-[target configuration](configs/datasets/targets.json) requests 1,048,576 training spectra, 262,144 validation spectra,
-and 262,144 test spectra. In each split, 25% are synthetic notches (F4a), 25% are two-band profiles (F4b), and 50% are
-retained from the corresponding static split. The optional F1 family samples absorptance between 0.05 and 0.95 in each
-of its three bands by default.
+a target-only HDF5 dataset using the static dataset's material vocabulary and wavelength grid.
 
-Set target counts independently under `family_counts.TRAIN`, `family_counts.VALIDATION`, and `family_counts.TEST`.
-Retention rows record their original row index and come from the corresponding static split. Hard/smooth variants of
-a synthetic target belong to the same split. The shipped target recipe sets `closest_neighbor_threshold` to `null` to
-preserve its paired profiles. To enforce spectral separation across all target rows too, set a numeric threshold.
+### Configure the target dataset
+
+The default target configuration matches the static split sizes. In each split, 25% of the spectra are absorptance
+notches (`F4a`), 25% have two high-absorptance bands (`F4b`), and 50% come from the corresponding static split
+(`retention`). To change the mix for an experiment, edit the row counts under `family_counts.TRAIN`,
+`family_counts.VALIDATION`, and `family_counts.TEST` independently in [targets.json](configs/datasets/targets.json).
+Use `0` for any target type you want to omit from a split.
+
+| Configuration key | Target spectrum                                                                                          |
+|-------------------|----------------------------------------------------------------------------------------------------------|
+| `F0`              | TMM spectrum of a Ge/Ag/Ge/Ag coating on Si, with sampled film thicknesses.                              |
+| `F1`              | Independent absorptance levels in the 3–5, 5–8, and 8–14 µm bands, sampled from 0.05 to 0.95 by default. |
+| `F2`              | High absorptance in a radiative-cooling window (8–13 or 8–14 µm by default) and low absorptance outside. |
+| `F3`              | One high-absorptance band on a low background, with a randomly sampled start wavelength and width.       |
+| `F4a`             | A single low-absorptance notch in an otherwise high-absorptance spectrum.                                |
+| `F4b`             | Two separate bands of high absorptance on a low-absorptance background.                                  |
+| `F5`              | An absorbing transmission stopband. Outside the band, transmittance is high or equals reflectance.       |
+| `F6`              | A narrow Gaussian absorptance peak with a sampled center, width, amplitude, and baseline.                |
+| `F7`              | TMM spectrum of a Salisbury screen, multi-cavity stack, or Tamm structure with sampled layer parameters. |
+| `retention`       | A spectrum copied from the matching static split, with its original row index recorded.                  |
+
+The absorptance profiles (`F1` through `F4b`, plus `F6`) have zero transmittance, so reflectance is one minus
+absorptance. When the generator produces hard-edged and smooth versions of a target, both belong to the same split.
+The default recipe sets `closest_neighbor_threshold` to `null` to preserve these pairs. To enforce spectral separation
+across all target rows too, set a numeric threshold.
 Both members of a proposed pair must satisfy it against each other and previously accepted rows.
 Target subsampling retains the entire available TEST split by default. Use `--test-rows` to select a different count.
 
@@ -227,15 +269,52 @@ refines a fixed material sequence against a supplied R/T/A spectrum.
 
 ## Data and provenance
 
-The downloader retrieves 16 refractive-index datasets and verifies each CSV against its pinned SHA-256 digest.
+The downloader retrieves the following 16 refractive-index datasets from Refractiveindex.info and verifies each CSV
+against its pinned SHA-256 digest.
+
+| Material                                   | Downloaded CSV             | Source record                          |
+|--------------------------------------------|----------------------------|----------------------------------------|
+| Silver                                     | `Ag_Yang.csv`              | [Yang et al. (2015)][ri-ag]            |
+| Aluminum                                   | `Al_Rakic.csv`             | [Rakić (1995)][ri-al]                  |
+| Aluminum oxide                             | `Al2O3_Kischkat.csv`       | [Kischkat et al. (2012)][ri-al2o3]     |
+| Aluminum nitride                           | `AlN_Kischkat.csv`         | [Kischkat et al. (2012)][ri-aln]       |
+| Evaporated gold                            | `Au_Olmon-ev.csv`          | [Olmon et al. (2012)][ri-au]           |
+| Germanium                                  | `Ge_Burnett.csv`           | [Burnett et al. (2016)][ri-ge]         |
+| Hafnium dioxide                            | `HfO2_Franta.csv`          | [Franta et al. (2015)][ri-hfo2]        |
+| Magnesium fluoride                         | `MgF2_Franta.csv`          | [Franta et al. (2017)][ri-mgf2]        |
+| Silicon                                    | `Si_Shkondin.csv`          | [Shkondin et al. (2017)][ri-si]        |
+| Silicon nitride                            | `Si3N4_Kischkat.csv`       | [Kischkat et al. (2012)][ri-si3n4]     |
+| Silicon dioxide                            | `SiO2_Kischkat.csv`        | [Kischkat et al. (2012)][ri-sio2]      |
+| Tantalum pentoxide                         | `Ta2O5_Franta.csv`         | [Franta et al. (2015)][ri-ta2o5]       |
+| Titanium nitride (atomic layer deposition) | `TiN_Beliaev-ALD.csv`      | [Beliaev et al. (2023)][ri-tin]        |
+| Titanium dioxide                           | `TiO2_Kischkat.csv`        | [Kischkat et al. (2012)][ri-tio2]      |
+| Zinc selenide                              | `ZnSe_Querry.csv`          | [Querry (1987)][ri-znse]               |
+| LZOS K108 optical glass                    | `LZOS%20K108_Bassarab.csv` | [Bassarab et al. (2023)][ri-k108-lzos] |
+
+[ri-ag]: https://refractiveindex.info/?shelf=main&book=Ag&page=Yang
+[ri-al]: https://refractiveindex.info/?shelf=main&book=Al&page=Rakic
+[ri-al2o3]: https://refractiveindex.info/?shelf=main&book=Al2O3&page=Kischkat
+[ri-aln]: https://refractiveindex.info/?shelf=main&book=AlN&page=Kischkat
+[ri-au]: https://refractiveindex.info/?shelf=main&book=Au&page=Olmon-ev
+[ri-ge]: https://refractiveindex.info/?shelf=main&book=Ge&page=Burnett
+[ri-hfo2]: https://refractiveindex.info/?shelf=main&book=HfO2&page=Franta
+[ri-mgf2]: https://refractiveindex.info/?shelf=main&book=MgF2&page=Franta
+[ri-si]: https://refractiveindex.info/?shelf=main&book=Si&page=Shkondin
+[ri-si3n4]: https://refractiveindex.info/?shelf=main&book=Si3N4&page=Kischkat
+[ri-sio2]: https://refractiveindex.info/?shelf=main&book=SiO2&page=Kischkat
+[ri-ta2o5]: https://refractiveindex.info/?shelf=main&book=Ta2O5&page=Franta-2015
+[ri-tin]: https://refractiveindex.info/?shelf=main&book=TiN&page=Beliaev-ALD
+[ri-tio2]: https://refractiveindex.info/?shelf=main&book=TiO2&page=Kischkat
+[ri-znse]: https://refractiveindex.info/?shelf=main&book=ZnSe&page=Querry
+[ri-k108-lzos]: https://refractiveindex.info/?shelf=glass&book=K108-LZOS&page=Bassarab
+
 Filenames identify the material and measurement source. The static generator assigns material indices in sorted
 filename order, using the alias before the first underscore. For your own CSVs, use the `wl,n` and optional `wl,k`
 format, with wavelengths in µm spanning the simulation grid. Use the same material indices and wavelength grid for a
 checkpoint and its evaluation dataset.
 
 Cite M. N. Polyanskiy, *Refractiveindex.info database of optical constants*, Scientific Data 11, 94 (2024), and the
-papers reporting the measurements for the materials you use. Each download entry identifies the corresponding database
-record. [Database and citation guidance](https://github.com/polyanskiy/refractiveindex.info-database) · [Data descriptor](https://doi.org/10.1038/s41597-023-02898-2) · [Download sources](multilayerai/scripts/download_refractive_indices.py)
+original publications listed in the source records for the materials you use. [Database and citation guidance](https://github.com/polyanskiy/refractiveindex.info-database) · [Data descriptor](https://doi.org/10.1038/s41597-023-02898-2) · [Download sources](multilayerai/scripts/download_refractive_indices.py)
 
 The vectorized solver builds on Steven Byrnes' transfer-matrix implementation. [tmm](https://github.com/sbyrnes321/tmm) ·
 [Thin-film optics derivation](https://arxiv.org/abs/1603.02720)

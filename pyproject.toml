@@ -7,7 +7,7 @@ name = "photonic-multilayer-ai"
 version = "0.1.0"
 description = "Physics-verified inverse design of photonic multilayer stacks with PyTorch"
 readme = "README.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE", "licenses/*.txt"]
 authors = [{name = "Bartosz Wieciech"}]
