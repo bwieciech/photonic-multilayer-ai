@@ -207,6 +207,17 @@ Both members of a proposed pair must satisfy it against each other and previousl
 `max_consecutive_rejected_batches` also defaults to `null`, so generation keeps sampling without a limit. To make it
 fail when a family runs out of distinct rows in a split, set the key to the number of consecutive batches that may add
 no row.
+
+`center_wavelength_holdout` keeps the synthetic targets of different splits apart by center wavelength. The center is
+the band midpoint for `F3`, `F4a`, and `F5`, the midpoint between the start of the first band and the end of the second
+for `F4b`, and the sampled center for `F6` and `F7`. VALIDATION and TEST accept only targets centered inside their
+windows in `windows_um`. TRAIN accepts only targets centered at least `guard_um` outside every window, so the centers of
+two synthetic targets from different splits differ by more than `guard_um`. Windows of different splits must be at
+least `guard_um` apart. Each window removes its width plus twice the guard from the centers available to TRAIN. `F0`,
+`F1`, and `F2` have no center wavelength, so each can have rows in only one split while the hold-out is set. Generation
+fails at startup when a family cannot reach the region of a split that requests its rows. Retention rows are not
+affected. Set the key to `null` to sample every split from the full parameter ranges.
+
 Target subsampling retains the entire available TEST split by default. Use `--test-rows` to select a different count.
 
 When an inverse checkpoint was initialized from another dataset, its final TEST report includes an overlap audit

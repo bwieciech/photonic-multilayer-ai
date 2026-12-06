@@ -5,7 +5,9 @@ from numpy.typing import NDArray
 
 from multilayerai.dataset.dataset_type import DatasetType
 from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
+from multilayerai.targets.center_wavelength_holdout import CenterWavelengthHoldout
 from multilayerai.targets.metadata_schema import FamilyId
+from multilayerai.targets.target_families import TargetParams
 
 
 class TargetProposalQuota:
@@ -16,12 +18,14 @@ class TargetProposalQuota:
         family: FamilyId,
         similarity_filter: SpectrumSimilarityFilter | None,
         max_consecutive_rejected_batches: int | None,
+        center_wavelength_holdout: CenterWavelengthHoldout | None,
     ):
         self.requested = requested
         self.split = split
         self.family = family
         self.similarity_filter = similarity_filter
         self.max_consecutive_rejected_batches = max_consecutive_rejected_batches
+        self.center_wavelength_holdout = center_wavelength_holdout
         self.accepted = 0
 
     def batches(self, batch_size: int) -> Iterator[range]:
@@ -38,10 +42,18 @@ class TargetProposalQuota:
                 and empty_batches >= self.max_consecutive_rejected_batches
             ):
                 raise RuntimeError(
-                    f"No distinct {self.family.name} proposals in {empty_batches} consecutive "
-                    f"batches for {self.split.name}: requested {self.requested}, "
+                    f"No {self.family.name} proposals accepted in {empty_batches} "
+                    f"consecutive batches for {self.split.name}: requested {self.requested}, "
                     f"accepted {self.accepted}, attempted {attempted}."
                 )
+
+    def admits(self, params: TargetParams) -> bool:
+        return (
+            self.center_wavelength_holdout is None
+            or self.center_wavelength_holdout.admits_target(
+                self.split, self.family, params
+            )
+        )
 
     def accept_batch(self, spectra: NDArray[np.float32]) -> NDArray[np.bool_]:
         if self.similarity_filter is None:

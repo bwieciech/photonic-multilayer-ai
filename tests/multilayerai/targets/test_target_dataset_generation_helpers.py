@@ -37,6 +37,7 @@ class RecordingChunkWriter:
     def __init__(self, max_chunk_size: int = 8):
         self.similarity_filter = None
         self.max_consecutive_rejected_batches = 100
+        self.center_wavelength_holdout = None
         self.max_chunk_size = max_chunk_size
         self.rows: List[Tuple[NDArray[np.float32], Mapping[str, Any]]] = []
 
@@ -594,7 +595,7 @@ class TestSyntheticRowGenerationHelpers(unittest.TestCase):
                 generate()
             self.assertEqual(
                 str(error.exception),
-                f"No distinct {name} proposals in 100 consecutive batches for TEST: requested {requested}, accepted 0, attempted {attempted}.",
+                f"No {name} proposals accepted in 100 consecutive batches for TEST: requested {requested}, accepted 0, attempted {attempted}.",
             )
             self.assertEqual(writer.rows, [])
 
@@ -1267,6 +1268,19 @@ class TestProvenanceAndOutputValidation(unittest.TestCase):
         # then
         self.assertEqual(payload["tmm_device"], "cpu")
         is_available.assert_called_once_with()
+
+    def test_generator_payload_records_a_configured_thickness_cap(self) -> None:
+        # given
+        config = replace(self.make_config(), strict_thickness_max_um=0.6)
+
+        # when
+        payload = module.build_generator_config_payload(
+            config=config,
+            family_counts=config.family_counts,
+        )
+
+        # then
+        self.assertEqual(payload["strict_thickness_max_um"], 0.6)
 
     def test_generator_payload_records_resolved_parameter_bound_overrides(
         self,

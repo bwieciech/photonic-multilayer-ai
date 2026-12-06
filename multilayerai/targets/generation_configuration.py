@@ -13,6 +13,10 @@ from multilayerai.dataset.dataset_type import DatasetType
 from multilayerai.dataset.spectrum_similarity_filter import (
     validate_min_mean_absolute_difference,
 )
+from multilayerai.targets.center_wavelength_holdout import (
+    FAMILIES_WITHOUT_CENTER_WAVELENGTH,
+    CenterWavelengthHoldout,
+)
 from multilayerai.targets.parameter_bounds import TargetParameterBounds
 
 DEFAULT_MAX_CHUNK_SIZE: int = 2**14
@@ -257,6 +261,23 @@ class TargetFamilyCounts:
         }
 
 
+def _validate_families_without_center_use_one_split(
+    family_counts: TargetFamilyCounts,
+) -> None:
+    for family in FAMILIES_WITHOUT_CENTER_WAVELENGTH:
+        populated_splits = [
+            split.name
+            for split, counts in family_counts.by_split().items()
+            if counts.to_dict()[family.name] > 0
+        ]
+        if len(populated_splits) > 1:
+            raise ValueError(
+                f"center_wavelength_holdout cannot separate {family.name} across "
+                f"splits, because {family.name} has no center wavelength. Give it "
+                f"rows in one split only. Received rows in {populated_splits}."
+            )
+
+
 @dataclass(frozen=True)
 class StandaloneDatasetMetadata:
     wavelength_um_lo: float
@@ -326,6 +347,7 @@ class TargetDatasetGenerationConfig:
     tmm_device: str = "cpu"
     min_mean_absolute_difference: Optional[float] = None
     max_consecutive_rejected_batches: Optional[int] = None
+    center_wavelength_holdout: Optional[CenterWavelengthHoldout] = None
 
     def __init__(
         self,
@@ -347,6 +369,7 @@ class TargetDatasetGenerationConfig:
         ] = _UNSET_PARAMETER_BOUNDS,
         min_mean_absolute_difference: Optional[float] = None,
         max_consecutive_rejected_batches: Optional[int] = None,
+        center_wavelength_holdout: Optional[CenterWavelengthHoldout] = None,
     ) -> None:
         resolved_family_parameter_bounds = _resolve_constructor_family_parameter_bounds(
             family_parameter_bounds=family_parameter_bounds,
@@ -373,6 +396,7 @@ class TargetDatasetGenerationConfig:
         object.__setattr__(
             self, "max_consecutive_rejected_batches", max_consecutive_rejected_batches
         )
+        object.__setattr__(self, "center_wavelength_holdout", center_wavelength_holdout)
         object.__setattr__(self, "seed", seed)
         object.__setattr__(self, "hard_edge_fraction", hard_edge_fraction)
         object.__setattr__(
@@ -397,6 +421,7 @@ class TargetDatasetGenerationConfig:
             "max_chunk_size",
             "min_mean_absolute_difference",
             "max_consecutive_rejected_batches",
+            "center_wavelength_holdout",
             "seed",
             "hard_edge_fraction",
             "strict_thickness_max_um",
@@ -422,6 +447,7 @@ class TargetDatasetGenerationConfig:
             if raw_standalone_metadata is None
             else StandaloneDatasetMetadata.from_dict(raw_standalone_metadata)
         )
+        raw_holdout = raw_config.get("center_wavelength_holdout")
         config = cls(
             refractive_indices_dir=raw_config["refractive_indices_dir"],
             output_dataset_path=raw_config["output_dataset_path"],
@@ -436,6 +462,11 @@ class TargetDatasetGenerationConfig:
             min_mean_absolute_difference=raw_config.get("min_mean_absolute_difference"),
             max_consecutive_rejected_batches=raw_config.get(
                 "max_consecutive_rejected_batches"
+            ),
+            center_wavelength_holdout=(
+                None
+                if raw_holdout is None
+                else CenterWavelengthHoldout.from_dict(raw_holdout)
             ),
             hard_edge_fraction=raw_config.get(
                 "hard_edge_fraction", DEFAULT_HARD_EDGE_FRACTION
@@ -459,6 +490,9 @@ class TargetDatasetGenerationConfig:
         if self.min_mean_absolute_difference is not None:
             validate_min_mean_absolute_difference(self.min_mean_absolute_difference)
         validate_max_consecutive_rejected_batches(self.max_consecutive_rejected_batches)
+        if self.center_wavelength_holdout is not None:
+            self.center_wavelength_holdout.validate()
+            _validate_families_without_center_use_one_split(self.family_counts)
         if not isinstance(self.family_parameter_bounds, TargetParameterBounds):
             raise ValueError("family_parameter_bounds must use TargetParameterBounds.")
         self.family_parameter_bounds.validate()

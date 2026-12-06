@@ -251,7 +251,7 @@ class TestFilteredTargetSplits(unittest.TestCase):
             generate_target_dataset(config)
         self.assertEqual(
             str(error.exception),
-            "No distinct F6 proposals in 7 consecutive batches for TRAIN: "
+            "No F6 proposals accepted in 7 consecutive batches for TRAIN: "
             "requested 1, accepted 0, attempted 7.",
         )
         self.assertFalse(os.path.exists(self.output))

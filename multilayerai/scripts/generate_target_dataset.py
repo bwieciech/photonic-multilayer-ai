@@ -12,6 +12,11 @@ from multilayerai.dataset.split_metadata import dataset_identity
 from multilayerai.dataset.spectrum_similarity_filter import SpectrumSimilarityFilter
 from multilayerai.targets.proposal_quota import TargetProposalQuota
 from multilayerai.utils.atomic import atomic_output_path
+from multilayerai.targets.center_wavelength_holdout import (
+    CENTER_WAVELENGTH_UM_BY_FAMILY,
+    REACHABILITY_PROBE_DRAWS,
+    CenterWavelengthHoldout,
+)
 from multilayerai.targets.generation_configuration import (
     DEFAULT_HARD_EDGE_FRACTION,
     DEFAULT_MAX_CHUNK_SIZE,
@@ -113,9 +118,11 @@ class TargetsChunkWriter:
         max_chunk_size: int,
         similarity_filter: Optional[SpectrumSimilarityFilter] = None,
         max_consecutive_rejected_batches: Optional[int] = None,
+        center_wavelength_holdout: Optional[CenterWavelengthHoldout] = None,
     ):
         self.similarity_filter = similarity_filter
         self.max_consecutive_rejected_batches = max_consecutive_rejected_batches
+        self.center_wavelength_holdout = center_wavelength_holdout
         self.file = file
         self.dataset_type = dataset_type
         self.max_chunk_size = int(max_chunk_size)
@@ -185,6 +192,17 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     )
     f6_family = F6NarrowPeakFamily(parameter_bounds=config.family_parameter_bounds.f6)
     f7_family = build_f7_family(config)
+    require_reachable_holdout_regions(
+        config,
+        [
+            *(
+                (family_name, family_id, boxy_families[family_name])
+                for family_name, family_id in BOXY_FAMILY_NAMES_AND_IDS
+            ),
+            ("F6", FamilyId.F6, f6_family),
+            ("F7", FamilyId.F7, f7_family),
+        ],
+    )
     similarity_filter = None
     if config.min_mean_absolute_difference is not None:
         similarity_filter = SpectrumSimilarityFilter(
@@ -250,6 +268,41 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     return config.output_dataset_path
 
 
+def require_reachable_holdout_regions(
+    config: TargetDatasetGenerationConfig,
+    families: Sequence[Tuple[str, FamilyId, Optional[TargetFamily]]],
+) -> None:
+    holdout = config.center_wavelength_holdout
+    if holdout is None:
+        return
+    for family_name, family_id, family in families:
+        requested_splits = {
+            split
+            for split, counts in config.family_counts.by_split().items()
+            if counts.to_dict()[family_name] > 0
+        }
+        if (
+            family_id not in CENTER_WAVELENGTH_UM_BY_FAMILY
+            or len(requested_splits) == 0
+        ):
+            continue
+        # An unreachable region would otherwise reject proposals forever.
+        reachable_splits = holdout.reachable_splits(
+            family_id,
+            family.sample_params,
+            np.random.default_rng([int(config.seed), int(family_id.value)]),
+        )
+        unreachable = sorted(
+            split.name for split in requested_splits - reachable_splits
+        )
+        if len(unreachable) > 0:
+            raise ValueError(
+                f"center_wavelength_holdout leaves no {family_name} targets for "
+                f"{unreachable}: none of {REACHABILITY_PROBE_DRAWS} sampled center "
+                "wavelengths fell in the region of those splits."
+            )
+
+
 def build_f0_family(
     config: TargetDatasetGenerationConfig,
 ) -> Optional[F0MotifSimulatedFamily]:
@@ -313,6 +366,7 @@ def generate_split_rows(
         max_chunk_size=config.max_chunk_size,
         similarity_filter=similarity_filter,
         max_consecutive_rejected_batches=config.max_consecutive_rejected_batches,
+        center_wavelength_holdout=config.center_wavelength_holdout,
     )
     add_f0_rows_for_split(
         config=config,
@@ -473,6 +527,22 @@ def add_retention_rows_for_split(
     )
 
 
+def build_proposal_quota(
+    num_rows: int,
+    dataset_type: DatasetType,
+    family_id: FamilyId,
+    chunk_writer: TargetsChunkWriter,
+) -> TargetProposalQuota:
+    return TargetProposalQuota(
+        num_rows,
+        dataset_type,
+        family_id,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
+        chunk_writer.center_wavelength_holdout,
+    )
+
+
 def generate_f0_rows(
     f0_family: F0MotifSimulatedFamily,
     num_rows: int,
@@ -483,13 +553,7 @@ def generate_f0_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     batch_size = resolve_f0_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
-    quota = TargetProposalQuota(
-        num_rows,
-        dataset_type,
-        FamilyId.F0,
-        chunk_writer.similarity_filter,
-        chunk_writer.max_consecutive_rejected_batches,
-    )
+    quota = build_proposal_quota(num_rows, dataset_type, FamilyId.F0, chunk_writer)
     for candidates in quota.batches(batch_size):
         sampled_params_batch: List[TargetParams] = []
         for unpaired_index in candidates:
@@ -548,13 +612,7 @@ def generate_smooth_family_rows(
     wavelengths_um: NDArray[np.float32],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    quota = TargetProposalQuota(
-        num_rows,
-        dataset_type,
-        family_id,
-        chunk_writer.similarity_filter,
-        chunk_writer.max_consecutive_rejected_batches,
-    )
+    quota = build_proposal_quota(num_rows, dataset_type, family_id, chunk_writer)
     for candidate in quota.batches(1):
         unpaired_index = candidate.start
         rng = build_unpaired_rng(
@@ -564,6 +622,8 @@ def generate_smooth_family_rows(
             unpaired_index=unpaired_index,
         )
         params = family.sample_params(rng)
+        if not quota.admits(params):
+            continue
         target_rta = family.render(
             wavelengths_um=wavelengths_um,
             params=params,
@@ -595,15 +655,9 @@ def generate_f7_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     batch_size = resolve_f7_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
-    quota = TargetProposalQuota(
-        num_rows,
-        dataset_type,
-        FamilyId.F7,
-        chunk_writer.similarity_filter,
-        chunk_writer.max_consecutive_rejected_batches,
-    )
+    quota = build_proposal_quota(num_rows, dataset_type, FamilyId.F7, chunk_writer)
     for candidates in quota.batches(batch_size):
-        sampled_params_batch = [
+        proposed_params_batch = [
             f7_family.sample_params(
                 build_unpaired_rng(
                     seed=seed,
@@ -614,6 +668,11 @@ def generate_f7_rows(
             )
             for unpaired_index in candidates
         ]
+        sampled_params_batch = [
+            params for params in proposed_params_batch if quota.admits(params)
+        ]
+        if len(sampled_params_batch) == 0:
+            continue
         target_rta_batch = f7_family.render_batch(
             wavelengths_um=wavelengths_um,
             params_batch=sampled_params_batch,
@@ -696,13 +755,7 @@ def add_unpaired_smooth_rows(
     wavelengths_um: NDArray[np.float32],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    quota = TargetProposalQuota(
-        num_rows,
-        dataset_type,
-        family_id,
-        chunk_writer.similarity_filter,
-        chunk_writer.max_consecutive_rejected_batches,
-    )
+    quota = build_proposal_quota(num_rows, dataset_type, family_id, chunk_writer)
     for candidate in quota.batches(1):
         unpaired_index = candidate.start
         rng = build_boxy_unpaired_rng(
@@ -712,6 +765,8 @@ def add_unpaired_smooth_rows(
             unpaired_index=unpaired_index,
         )
         params = family.sample_params(rng)
+        if not quota.admits(params):
+            continue
         edge_width_um = float(family.sample_edge_width_um(rng))
         target_rta = family.render(
             wavelengths_um=wavelengths_um,
@@ -747,13 +802,7 @@ def add_paired_rows(
     edge_width_sampler: Callable[[np.random.Generator], float],
     chunk_writer: TargetsChunkWriter,
 ) -> None:
-    quota = TargetProposalQuota(
-        num_pairs,
-        dataset_type,
-        family_id,
-        chunk_writer.similarity_filter,
-        chunk_writer.max_consecutive_rejected_batches,
-    )
+    quota = build_proposal_quota(num_pairs, dataset_type, family_id, chunk_writer)
     for _ in quota.batches(1):
         pair_id = pair_id_generator.next(dataset_type=dataset_type, family_id=family_id)
         rng = build_pair_rng(
@@ -763,6 +812,8 @@ def add_paired_rows(
             pair_id=pair_id,
         )
         params = params_sampler(rng)
+        if not quota.admits(params):
+            continue
         edge_width_um = float(edge_width_sampler(rng))
 
         hard_target_rta = family.render(
@@ -1008,6 +1059,11 @@ def build_generator_config_payload(
             None
             if config.min_mean_absolute_difference is None
             else float(config.min_mean_absolute_difference)
+        ),
+        "center_wavelength_holdout": (
+            None
+            if config.center_wavelength_holdout is None
+            else config.center_wavelength_holdout.to_dict()
         ),
         "per_family_allocations": family_counts.to_dict(),
         "parameter_bounds": build_parameter_bounds_payload(
