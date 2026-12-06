@@ -1,20 +1,21 @@
 import argparse
-from contextlib import closing, nullcontext
 import glob
 import json
 import os.path
 from dataclasses import asdict
 from functools import partial
-from typing import Callable, Dict, Collection, Tuple, List
+from typing import Callable, Dict, Collection, Optional, Tuple, List
 
-import faiss
 import h5py
 import numpy as np
 import torch.cuda
 from numpy.typing import NDArray
 
 from multilayerai.configuration import DatasetConfiguration
-from multilayerai.configuration.dataset_configuration import MaterialConfiguration
+from multilayerai.configuration.dataset_configuration import (
+    MaterialConfiguration,
+    validate_max_consecutive_rejected_batches,
+)
 from multilayerai.configuration.material_roles import resolve_material_aliases
 from multilayerai.dataset.static_split_plan import (
     build_layer_quotas,
@@ -32,7 +33,6 @@ from multilayerai.utils.padding import pad_with
 from multilayerai.utils.refractiveindex_info import RefractiveIndexInfoCsvParser
 
 DATASET_FILENAME = "dataset.hdf5"
-MAX_CONSECUTIVE_REJECTED_BATCHES = 100
 
 
 def prepare_output_dataset_path(output_dir: str) -> str:
@@ -207,22 +207,23 @@ def generate_dataset(
 ) -> None:
     # Check the configuration before creating a file, including for empty splits.
     resolve_sampling_materials(dataset_config, available_materials_aliases)
+    validate_max_consecutive_rejected_batches(
+        dataset_config.max_consecutive_rejected_batches
+    )
     if dataset_path is None:
         dataset_path = prepare_output_dataset_path(dataset_config.output_dir)
     seed = np.random.SeedSequence(dataset_config.random_seed)
-    quota_rng, label_rng, layer_rng, simulation_rng = [
-        np.random.default_rng(stream) for stream in seed.spawn(4)
+    quota_rng, label_rng, simulation_rng = [
+        np.random.default_rng(stream) for stream in seed.spawn(3)
     ]
     quotas = build_layer_quotas(dataset_config, quota_rng)
     labels = shuffle_split_labels(quotas, label_rng)
     similarity_filter = None
-    if dataset_config.closest_neighbor_threshold is not None:
+    if dataset_config.min_mean_absolute_difference is not None:
         similarity_filter = SpectrumSimilarityFilter(
-            faiss.IndexFlatIP(3 * len(wavelengths_um)),
-            dataset_config.closest_neighbor_threshold,
+            3 * len(wavelengths_um), dataset_config.min_mean_absolute_difference
         )
     with (
-        closing(similarity_filter) if similarity_filter is not None else nullcontext(),
         atomic_output_path(dataset_path, overwrite=False) as temporary_path,
         h5py.File(temporary_path, "w") as file,
     ):
@@ -249,7 +250,13 @@ def generate_dataset(
             wavelengths_um,
             rng=simulation_rng,
         )
-        fill_split_quotas(writer, labels, similarity_filter, layer_rng, simulate)
+        fill_split_quotas(
+            writer,
+            labels,
+            similarity_filter,
+            simulate,
+            dataset_config.max_consecutive_rejected_batches,
+        )
         writer.verify_counts()
 
 
@@ -257,8 +264,8 @@ def fill_split_quotas(
     writer: StaticSplitWriter,
     labels: Dict[int, NDArray[np.int8]],
     similarity_filter: SpectrumSimilarityFilter | None,
-    layer_rng: np.random.Generator,
     simulate: Callable[[int, int], Tuple[NDArray[int], NDArray[float], NDArray[float]]],
+    max_consecutive_rejected_batches: Optional[int],
 ) -> None:
     # Let shallow stacks claim their spectra before deeper stacks can reproduce them.
     for layer, split_labels in sorted(labels.items()):
@@ -285,11 +292,14 @@ def fill_split_quotas(
                 stalled = 0
             elif similarity_filter is not None:
                 stalled += 1
-                if stalled >= MAX_CONSECUTIVE_REJECTED_BATCHES:
+                if (
+                    max_consecutive_rejected_batches is not None
+                    and stalled >= max_consecutive_rejected_batches
+                ):
                     raise RuntimeError(
                         f"No spectra accepted in {stalled} consecutive batches for {layer} layers. "
                         f"Requested {len(split_labels)}, accepted {accepted}, attempted {attempted}. "
-                        f"closest_neighbor_threshold={similarity_filter.threshold}."
+                        f"min_mean_absolute_difference={similarity_filter.threshold}."
                     )
             print(
                 f"{layer} layers: accepted {accepted}/{len(split_labels)} after {attempted} attempts"

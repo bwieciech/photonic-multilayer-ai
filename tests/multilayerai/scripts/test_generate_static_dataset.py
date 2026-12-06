@@ -84,8 +84,8 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 writer,
                 {2: np.zeros(1, dtype=np.int8), 1: np.zeros(3, dtype=np.int8)},
                 None,
-                np.random.default_rng(1),
                 simulate,
+                100,
             )
             # then
             self.assertEqual(file.attrs["num_rows"], 4)
@@ -106,7 +106,8 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 num_materials_lo=1,
                 num_materials_hi=1,
                 wavelength_points=3,
-                closest_neighbor_threshold=0.99,
+                min_mean_absolute_difference=0.05,
+                max_consecutive_rejected_batches=3,
             )
             path = root / "config.json"
             path.write_text(json.dumps(asdict(config)))
@@ -114,9 +115,6 @@ class TestGenerateStaticDataset(unittest.TestCase):
             with (
                 mock.patch(
                     "sys.argv", ["generate_static_dataset", "--config-path", str(path)]
-                ),
-                mock.patch.object(
-                    generate_static_dataset, "MAX_CONSECUTIVE_REJECTED_BATCHES", 3
                 ),
                 mock.patch.object(
                     generate_static_dataset,
@@ -129,7 +127,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             self.assertEqual(
                 str(error.exception),
                 "No spectra accepted in 3 consecutive batches for 1 layers. "
-                "Requested 2, accepted 1, attempted 4. closest_neighbor_threshold=0.99.",
+                "Requested 2, accepted 1, attempted 4. min_mean_absolute_difference=0.05.",
             )
             self.assertEqual(simulate.call_count, 4)
             self.assertFalse((root / "out" / "dataset.hdf5").exists())
@@ -149,7 +147,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
                 max_chunk_size=16,
                 num_training_structures=16,
                 num_validation_structures=1,
-                closest_neighbor_threshold=None,
+                min_mean_absolute_difference=None,
                 random_seed=0,
             )
             path = root / "config.json"
@@ -385,20 +383,6 @@ class TestGenerateStaticDataset(unittest.TestCase):
                     "chunk_idx=1", file[DatasetType.TRAIN.name]["num_layers=2"]
                 )
 
-    def test_retired_neighbor_setting_reports_threshold_only_migration(self) -> None:
-        # given
-        settings = {
-            "refractive_indices_dir": ".",
-            "output_dir": ".",
-            "max_num_neighbors_above_threshold": 0,
-        }
-
-        # when / then
-        with self.assertRaisesRegex(
-            ValueError, "Remove max_num_neighbors_above_threshold"
-        ):
-            DatasetConfiguration.from_dict(settings)
-
     def test_generate_dataset_without_neighbor_filter_writes_data(self) -> None:
         # given
         configs = self._material_configs()
@@ -409,7 +393,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             config = replace(
                 DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=None,
+                min_mean_absolute_difference=None,
                 num_validation_structures=0,
                 num_training_structures=1,
                 num_layers_lo=2,
@@ -466,7 +450,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             config = replace(
                 DatasetConfiguration(refractive_indices_dir=".", output_dir=temp_dir),
-                closest_neighbor_threshold=None,
+                min_mean_absolute_difference=None,
                 num_validation_structures=0,
                 num_training_structures=1,
                 num_layers_lo=3,
@@ -534,7 +518,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
             "wavelength_points": 2,
             "num_training_structures": 1,
             "num_validation_structures": 1,
-            "closest_neighbor_threshold": None,
+            "min_mean_absolute_difference": None,
             "random_seed": 0,
         }
 
@@ -669,7 +653,7 @@ class TestGenerateStaticDataset(unittest.TestCase):
                     "wavelength_points": 2,
                     "num_training_structures": 1,
                     "num_validation_structures": 1,
-                    "closest_neighbor_threshold": None,
+                    "min_mean_absolute_difference": None,
                     "random_seed": 0,
                 }
             )

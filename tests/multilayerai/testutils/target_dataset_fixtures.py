@@ -74,12 +74,9 @@ def write_minimal_target_dataset(
     return written_rta
 
 
-def float32_cutoff_pair() -> np.ndarray:
-    # The stored rows exceed 0.995, whereas a second float32 rounding to unit length puts them below it.
+def rounded_cutoff_pair() -> np.ndarray:
+    # The mean absolute difference is 2^-100 / 6 below 0.25, yet float32 and
+    # float64 sums of the differences round to the cutoff.
     return np.array(
-        [
-            [[0.33742523, 0.32787895, 0.33469582], [0.15382676, 0.047522, 0.7986512]],
-            [[0.33241886, 0.38285217, 0.28472897], [0.20427765, 0.04506812, 0.7506542]],
-        ],
-        dtype=np.float32,
+        [[[1, 0.5, 0], [0, 0, 0]], [[2.0**-100, 0, 0], [0, 0, 0]]], dtype=np.float32
     )

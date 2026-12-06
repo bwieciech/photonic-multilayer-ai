@@ -32,7 +32,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             num_layers_hi=1,
             num_training_structures=5,
             num_validation_structures=0,
-            closest_neighbor_threshold=None,
+            min_mean_absolute_difference=None,
         )
         names = ["Air", "X", "Y"]
         materials = {
@@ -104,7 +104,8 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             num_materials_lo=1,
             num_materials_hi=1,
             num_training_structures=3,
-            closest_neighbor_threshold=0.99,
+            min_mean_absolute_difference=0.05,
+            max_consecutive_rejected_batches=3,
             num_validation_structures=0,
         )
         materials = {
@@ -117,13 +118,8 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             responses.append({"R": rows[:, :, :1], "T": rows[:, :, 1:2]})
 
         # when
-        with (
-            patch.object(
-                generate_static_dataset, "MAX_CONSECUTIVE_REJECTED_BATCHES", 3
-            ),
-            patch.object(
-                generate_static_dataset, "unpolarized_RT_vec", side_effect=responses
-            ),
+        with patch.object(
+            generate_static_dataset, "unpolarized_RT_vec", side_effect=responses
         ):
             generate_static_dataset.generate_dataset(
                 config,
@@ -139,6 +135,71 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
                 file["TRAIN/num_layers=1/chunk_idx=0/RTA"][:, 0], np.eye(3)
             )
 
+    def test_null_rejection_limit_keeps_sampling_until_a_distinct_spectrum_arrives(
+        self,
+    ) -> None:
+        # given
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config = DatasetConfiguration(
+            "",
+            directory.name,
+            num_layers_lo=1,
+            num_layers_hi=1,
+            num_materials_lo=1,
+            num_materials_hi=1,
+            num_training_structures=2,
+            min_mean_absolute_difference=0.05,
+            max_consecutive_rejected_batches=None,
+            num_validation_structures=0,
+        )
+        materials = {
+            name: MaterialConfiguration(name, lambda _: 1.0, False, 0.1, 0.2)
+            for name in ("Air", "X")
+        }
+        rejected_batches = 150
+        responses = []
+        for channels in ([0, 0], *[[0]] * rejected_batches, [1]):
+            rows = np.eye(3)[channels, None, :]
+            responses.append({"R": rows[:, :, :1], "T": rows[:, :, 1:2]})
+
+        # when
+        with (
+            patch.object(
+                generate_static_dataset, "unpolarized_RT_vec", side_effect=responses
+            ) as simulate,
+            redirect_stdout(StringIO()),
+        ):
+            generate_static_dataset.generate_dataset(
+                config, materials, {"Air": 0, "X": 1}, list(materials), [4.0]
+            )
+
+        # then
+        self.assertEqual(simulate.call_count, rejected_batches + 2)
+        with h5py.File(Path(directory.name) / "dataset.hdf5") as file:
+            np.testing.assert_array_equal(
+                file["TRAIN/num_layers=1/chunk_idx=0/RTA"][:, 0], np.eye(3)[:2]
+            )
+
+    def test_invalid_rejection_limit_raises_value_error_before_creating_a_file(
+        self,
+    ) -> None:
+        # given
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config = DatasetConfiguration(
+            "", directory.name, max_consecutive_rejected_batches=0
+        )
+
+        # when / then
+        with self.assertRaises(ValueError) as error:
+            generate_static_dataset.generate_dataset(config, {}, {}, [], [4.0])
+        self.assertEqual(
+            str(error.exception),
+            "max_consecutive_rejected_batches must be a positive integer or null.",
+        )
+        self.assertEqual(list(Path(directory.name).iterdir()), [])
+
     def test_resampling_replaces_only_rejected_spectra_and_their_labels(self) -> None:
         # given
         temporary = tempfile.TemporaryDirectory()
@@ -151,7 +212,7 @@ class TestStaticDatasetSimilarity(unittest.TestCase):
             num_materials_lo=1,
             num_materials_hi=1,
             num_training_structures=3,
-            closest_neighbor_threshold=0.99,
+            min_mean_absolute_difference=0.05,
             num_validation_structures=0,
         )
         indices = {"Air": 0, "X": 1, "Y": 2}

@@ -1,497 +1,398 @@
+import math
 import unittest
-from contextlib import closing
+from typing import List
 from unittest.mock import patch
 
 import faiss
 import numpy as np
+from numpy.typing import NDArray
 
 from multilayerai.dataset.spectrum_similarity_filter import (
     COMPARISON_BLOCK_SIZE,
     SpectrumSimilarityFilter,
-    normalize_spectra,
+    validate_min_mean_absolute_difference,
 )
-from tests.multilayerai.testutils.target_dataset_fixtures import float32_cutoff_pair
+from tests.multilayerai.testutils.spectrum_differences import (
+    pairwise_mean_absolute_differences,
+)
+from tests.multilayerai.testutils.target_dataset_fixtures import rounded_cutoff_pair
+
+
+def greedily_kept_rows(spectra: NDArray[np.float32], threshold: float) -> List[int]:
+    kept: List[int] = []
+    for row in range(len(spectra)):
+        candidate = spectra[row : row + 1]
+        if (
+            not kept
+            or pairwise_mean_absolute_differences(candidate, spectra[kept]).min()
+            >= threshold
+        ):
+            kept.append(row)
+    return kept
+
+
+class TestValidateMinMeanAbsoluteDifference(unittest.TestCase):
+    def test_values_outside_zero_to_one_and_non_numbers_raise_value_error(self) -> None:
+        # given
+        invalid = (None, -0.01, 1.01, True, "0.5", float("nan"), float("inf"))
+
+        # when / then
+        for threshold in invalid:
+            with (
+                self.subTest(threshold=threshold),
+                self.assertRaises(ValueError) as error,
+            ):
+                validate_min_mean_absolute_difference(threshold)
+            self.assertEqual(
+                str(error.exception),
+                "min_mean_absolute_difference must be a number in [0, 1].",
+            )
+
+    def test_inclusive_endpoints_and_numpy_scalars_are_accepted(self) -> None:
+        # given
+        valid = (0, 0.05, 1, np.float32(0.5), np.int64(1))
+
+        # when / then
+        for threshold in valid:
+            with self.subTest(threshold=threshold):
+                self.assertIsNone(validate_min_mean_absolute_difference(threshold))
 
 
 class TestSpectrumSimilarityFilter(unittest.TestCase):
-
-    def test_oppositely_signed_roundoff_in_one_row_cannot_hide_the_next_rows_overlap(
-        self,
-    ) -> None:
+    def test_invalid_threshold_raises_value_error(self) -> None:
         # given
-        spectra = np.zeros((3, 3, 3), dtype=np.float32)
-        spectra[0, :, 0] = 1
-        spectra[1, :, 1] = 1
-        spectra[2, :, 2] = 1
-        spectra[1, :, 0] = [-(2.0**-24), 2.0**-24, -(2.0**-100)]
-        spectra[2, :, 0] = -spectra[1, :, 0]
-        similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(9), 0.0)
-        # when
-        accepted = similarity.accept(spectra)
-        # then
-        # The R-channel sums are exactly -2^-100 and +2^-100; direct float64 sums lose both.
-        np.testing.assert_array_equal(accepted, [True, True, False])
+        threshold = 1.01
 
-    def test_rounding_up_to_the_cutoff_does_not_exclude_a_distinct_stored_spectrum(
-        self,
-    ) -> None:
-        # given
-        rows = float32_cutoff_pair()
-        rows[1, 1, 0] = np.nextafter(rows[1, 1, 0], np.float32(1))
-        raw = rows.reshape(2, -1).astype(np.float64)
-        unit = normalize_spectra(rows).astype(np.float64)
-        self.assertLess(np.dot(*raw) / np.prod(np.linalg.norm(raw, axis=1)), 0.995)
-        self.assertGreater(np.dot(*unit) / np.prod(np.linalg.norm(unit, axis=1)), 0.995)
         # when / then
-        batched = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-        self.assertTrue(batched.accept_group(rows))
-        separate = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-        separate.add_references(rows[:1])
-        np.testing.assert_array_equal(separate.matches(rows[1:]), [False])
-
-    def test_near_tie_in_prefilled_index_cannot_hide_a_match_in_later_raw_rows(
-        self,
-    ) -> None:
-        # given
-        rows = float32_cutoff_pair()
-        first, query = normalize_spectra(rows)
-        prefix = normalize_spectra((first + 0.00001 * (first - query))[None, :])
-        index = faiss.IndexFlatIP(6)
-        index.add(prefix)
-        similarity = SpectrumSimilarityFilter(index, 0.995)
-        similarity.add_references(rows[:1])
-        nearest = np.array([[0.995]], dtype=np.float32), np.array([[0]], dtype=np.int64)
-        # when
-        with patch.object(index, "search", return_value=nearest):
-            matches = similarity.matches(rows[1:])
-        # then
-        np.testing.assert_array_equal(matches, [True])
-
-    def test_retry_after_index_failure_keeps_raw_rows_aligned_and_close_releases_scratch(
-        self,
-    ) -> None:
-        # given
-        from tempfile import TemporaryFile
-        from multilayerai.dataset import raw_spectrum_store
-
-        scratch = TemporaryFile()
-        self.addCleanup(scratch.close)
-        rows = float32_cutoff_pair()
-        index = faiss.IndexFlatIP(6)
-        with patch.object(raw_spectrum_store, "TemporaryFile", return_value=scratch):
-            similarity = SpectrumSimilarityFilter(index, 0.995)
-        # when
-        with (
-            patch.object(index, "add", side_effect=RuntimeError("index failure")),
-            self.assertRaisesRegex(RuntimeError, "index failure"),
-        ):
-            similarity.add_references(np.zeros_like(rows))
-        similarity.add_references(rows[:1])
-        observed = similarity.matches(rows[1:])
-        similarity.close()
-        # then
-        self.assertEqual(index.ntotal, 1)
-        np.testing.assert_array_equal(observed, [True])
-        self.assertTrue(scratch.closed)
-
-    def test_stored_rta_above_cutoff_is_rejected_even_when_float32_unit_vectors_fall_below(
-        self,
-    ) -> None:
-        # given
-        vectors = float32_cutoff_pair()
-        raw = vectors.reshape(2, -1).astype(np.float64)
-        unit = normalize_spectra(vectors).astype(np.float64)
-
-        def cosine(rows):
-            return np.dot(*rows) / np.prod(np.linalg.norm(rows, axis=1))
-
-        self.assertGreater(cosine(raw), 0.995)
-        self.assertLess(cosine(unit), 0.995)
-        # when / then
-        together = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-        np.testing.assert_array_equal(together.accept(vectors), [True, False])
-        with self.subTest(method="pair"):
-            paired = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-            self.assertFalse(paired.accept_group(vectors))
-            self.assertEqual(paired.index.ntotal, 0)
-        with self.subTest(method="index"):
-            indexed = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-            self.assertTrue(indexed.accept_group(vectors[:1]))
-            repeated = np.repeat(vectors[1:], 2, axis=0)
-            np.testing.assert_array_equal(indexed.matches(repeated), [True, True])
-            self.assertFalse(indexed.accept_group(vectors[1:]))
-            self.assertEqual(indexed.index.ntotal, 1)
-
-    def test_exact_fractional_cosine_uses_original_binary_scales_in_each_coordinate(
-        self,
-    ) -> None:
-        # given
-        rows = np.array([[1, 0, 0], [0.375, 0.5, 0]], dtype=np.float32)
-        # 3/5 is strictly greater than the closest Python float to 0.6.
-        # when / then
-        for cutoff, expected in ((0.6, False), (np.nextafter(0.6, 1.0), True)):
-            filter_ = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), cutoff)
-            self.assertEqual(filter_.accept_group(rows), expected)
-
-    def test_normalization_zeros_only_entries_that_are_subnormal_after_division(
-        self,
-    ) -> None:
-        # given
-        tiny = np.finfo(np.float32).tiny
-        spectra = np.array(
-            [[2, tiny, -tiny, 2 * tiny, -2 * tiny], [0, 0, -tiny / 2, 0, 0]],
-            dtype=np.float32,
+        with self.assertRaises(ValueError) as error:
+            SpectrumSimilarityFilter(3, threshold)
+        self.assertEqual(
+            str(error.exception),
+            "min_mean_absolute_difference must be a number in [0, 1].",
         )
-        spectra.setflags(write=False)
+
+    def test_valid_threshold_is_stored_as_float(self) -> None:
+        # given
+        threshold = np.float32(0.5)
 
         # when
-        vectors = normalize_spectra(spectra)
+        similarity = SpectrumSimilarityFilter(3, threshold)
 
         # then
-        self.assertEqual(vectors.dtype, np.float32)
+        self.assertIs(type(similarity.threshold), float)
+        self.assertEqual(similarity.threshold, 0.5)
+
+    def test_candidates_closer_than_the_threshold_to_an_accepted_spectrum_are_rejected(
+        self,
+    ) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(6, 0.05)
+        reference = np.array([[[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]]])
+        batch = np.concatenate([reference + 0.04, reference + 0.06, reference - 0.06])
+
+        # when
+        first = similarity.accept(reference)
+        accepted = similarity.accept(batch)
+
+        # then
+        np.testing.assert_array_equal(first, [True])
+        np.testing.assert_array_equal(accepted, [False, True, True])
+        stored = similarity.index.reconstruct_n(0, 3)
+        self.assertEqual(stored.dtype, np.float32)
         np.testing.assert_array_equal(
-            vectors, [[1, 0, 0, tiny, -tiny], [0, 0, -1, 0, 0]]
+            stored,
+            np.concatenate([reference, batch[1:]]).reshape(3, 6).astype(np.float32),
         )
 
-    def test_subnormal_cosines_match_float64_for_batch_group_and_indexed_decisions(
+    def test_difference_is_averaged_over_every_wavelength_and_channel(self) -> None:
+        # given
+        reference = np.full((1, 2, 3), 0.25)
+        near = reference.copy()
+        near[0, 1, 2] += 0.24
+        far = reference.copy()
+        far[0, 0, 1] += 0.36
+        similarity = SpectrumSimilarityFilter(6, 0.05)
+        similarity.add_references(reference)
+
+        # when
+        matches = similarity.matches(np.concatenate([near, far]))
+
+        # then
+        # One of six values differs, so the means are 0.04 and 0.06.
+        np.testing.assert_array_equal(matches, [True, False])
+
+    def test_scaled_copy_of_a_spectrum_is_distinct_when_its_values_differ(self) -> None:
+        # given
+        spectrum = np.array([[[0.1, 0.2, 0.3]]])
+        batch = np.concatenate([spectrum, 2 * spectrum])
+
+        # when
+        together = SpectrumSimilarityFilter(3, 0.05).accept(batch)
+        grouped = SpectrumSimilarityFilter(3, 0.05).accept_group(batch)
+
+        # then
+        np.testing.assert_array_equal(together, [True, True])
+        self.assertTrue(grouped)
+
+    def test_difference_equal_to_the_threshold_passes_and_any_smaller_one_conflicts(
         self,
     ) -> None:
         # given
-        tiny = np.finfo(np.float32).tiny
-        subnormal = tiny / 4
-        for coordinate in (-2 * subnormal, -subnormal, -subnormal / 2):
-            with self.subTest(coordinate=coordinate):
-                pair = np.array(
-                    [[1, subnormal, 0], [coordinate, 1, tiny]], dtype=np.float32
-                )
-                pair.setflags(write=False)
-                left, right = pair.astype(np.float64)
-                cosine = (left @ right) / (np.linalg.norm(left) * np.linalg.norm(right))
-                match = cosine > 0
+        first = np.full((1, 111, 3), 0.25, dtype=np.float32)
+        second = first + np.float32(1 / 64)
+        pair = np.concatenate([first, second])
+        exact = 1 / 64
 
-                # when / then
-                with closing(
-                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
-                ) as batch:
-                    np.testing.assert_array_equal(batch.accept(pair), [True, not match])
-                with closing(
-                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
-                ) as group:
-                    self.assertEqual(group.accept_group(pair), not match)
-                with closing(
-                    SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
-                ) as indexed:
-                    indexed.add_references(pair[:1])
-                    np.testing.assert_array_equal(indexed.matches(pair[1:]), [match])
-                    np.testing.assert_array_equal(
-                        indexed.matches_normalized(pair[1:]), [match]
-                    )
+        # when / then
+        for threshold, distinct in (
+            (np.nextafter(exact, 0.0), True),
+            (exact, True),
+            (np.nextafter(exact, 1.0), False),
+        ):
+            with self.subTest(threshold=threshold):
+                together = SpectrumSimilarityFilter(333, threshold)
+                np.testing.assert_array_equal(together.accept(pair), [True, distinct])
+                grouped = SpectrumSimilarityFilter(333, threshold)
+                self.assertEqual(grouped.accept_group(pair), distinct)
+                indexed = SpectrumSimilarityFilter(333, threshold)
+                indexed.add_references(first)
+                np.testing.assert_array_equal(indexed.matches(second), [not distinct])
+                self.assertEqual(indexed.accept_group(second), distinct)
 
-    def test_external_normalized_query_is_cleaned_for_search_and_range_search(
+    def test_difference_below_the_cutoff_by_less_than_float_rounding_still_conflicts(
         self,
     ) -> None:
         # given
-        tiny = np.finfo(np.float32).tiny
-        # The third coordinate rounds up to the smallest normal float32.
-        rounds_to_tiny = np.nextafter(np.float64(tiny), 0.0)
-        query = np.array([[1, -tiny / 2, rounds_to_tiny]], dtype=np.float64)
-        query.setflags(write=False)
-        index = faiss.IndexFlatIP(3)
-        with closing(SpectrumSimilarityFilter(index, 0)) as similarity:
-            similarity.add_references(np.array([[0, 1, 0]], dtype=np.float32))
+        pair = rounded_cutoff_pair()
+        rounded_sum = np.abs(pair[0].astype(np.float64) - pair[1]).sum()
+        self.assertEqual(rounded_sum, 6 * 0.25)
+        together = SpectrumSimilarityFilter(6, 0.25)
+        grouped = SpectrumSimilarityFilter(6, 0.25)
+        indexed = SpectrumSimilarityFilter(6, 0.25)
+        indexed.add_references(pair[:1])
 
-            # when
-            with (
-                patch.object(index, "search", wraps=index.search) as search,
-                patch.object(
-                    index, "range_search", wraps=index.range_search
-                ) as range_search,
-            ):
-                matches = similarity.matches_normalized(query)
+        # when
+        accepted_together = together.accept(pair)
+        accepted_group = grouped.accept_group(pair)
+        matches = indexed.matches(pair[1:])
+        accepted_after_reference = indexed.accept_group(pair[1:])
+
+        # then
+        np.testing.assert_array_equal(accepted_together, [True, False])
+        self.assertFalse(accepted_group)
+        self.assertEqual(grouped.index.ntotal, 0)
+        np.testing.assert_array_equal(matches, [True])
+        self.assertFalse(accepted_after_reference)
+
+    def test_difference_above_the_cutoff_by_less_than_float_rounding_stays_distinct(
+        self,
+    ) -> None:
+        # given
+        pair = np.zeros((2, 2, 3), dtype=np.float32)
+        pair[0, 0] = [1, 0.5, 2.0**-100]
+        together = SpectrumSimilarityFilter(6, 0.25)
+        indexed = SpectrumSimilarityFilter(6, 0.25)
+        indexed.add_references(pair[:1])
+
+        # when
+        accepted = together.accept(pair)
+        matches = indexed.matches(pair[1:])
+
+        # then
+        np.testing.assert_array_equal(accepted, [True, True])
+        np.testing.assert_array_equal(matches, [False])
+
+    def test_tied_references_at_the_cutoff_cannot_hide_a_closer_one_ranked_after_them(
+        self,
+    ) -> None:
+        # given
+        tie = np.array([[1, 0.5, 0, 0, 0, 0]], dtype=np.float32)
+        closer = tie.copy()
+        closer[0, 1] -= np.float32(2.0**-25)
+        query = np.zeros((1, 6), dtype=np.float32)
+        similarity = SpectrumSimilarityFilter(6, 0.25)
+        similarity.add_references(np.repeat(tie, 5, axis=0))
+
+        # when
+        only_ties = similarity.matches(query)
+        similarity.add_references(closer)
+        with_closer = similarity.matches(query)
+
+        # then
+        # The float32 sum of the closer row also rounds to the cutoff of 1.5.
+        np.testing.assert_array_equal(only_ties, [False])
+        np.testing.assert_array_equal(with_closer, [True])
+
+    def test_reference_beyond_the_cutoff_ends_the_search_for_a_closer_one(self) -> None:
+        # given
+        tie = np.array([[1, 0.5, 0, 0, 0, 0]], dtype=np.float32)
+        similarity = SpectrumSimilarityFilter(6, 0.25)
+        similarity.add_references(np.concatenate([tie, np.ones((3, 6))]))
+
+        # when
+        with patch.object(
+            similarity.index, "search", wraps=similarity.index.search
+        ) as search:
+            matches = similarity.matches(np.zeros((1, 6), dtype=np.float32))
 
         # then
         np.testing.assert_array_equal(matches, [False])
-        for operation in (search, range_search):
-            operation.assert_called_once()
-            np.testing.assert_array_equal(
-                operation.call_args.args[0],
-                np.array([[1, 0, tiny]], dtype=np.float32),
-                strict=True,
-            )
+        self.assertEqual([call.args[1] for call in search.call_args_list], [1, 2])
 
-    def test_nonzero_signals_straddle_zero_cutoff_for_orthogonal_and_faintly_overlapping_spectra(
+    def test_index_distance_within_float32_rounding_of_the_cutoff_is_decided_exactly(
         self,
     ) -> None:
         # given
-        faint = np.float32(2**-40)
-        reference = np.array([[1, faint, 0]], dtype=np.float32)
-        queries = np.array([[0, 0, 1], [0, faint, 1]], dtype=np.float32)
+        below = rounded_cutoff_pair().reshape(2, 6)
+        tied = np.zeros((2, 6), dtype=np.float32)
+        tied[0, :2] = [1, 0.5]
+
         # when / then
-        for cutoff, expected in (
-            (np.nextafter(0.0, -1.0), [True, True]),
-            (0.0, [False, True]),
-            (np.nextafter(0.0, 1.0), [False, True]),
+        for pair, reported, conflicts in (
+            (tied, 1.5 * (1 - 1e-6), False),
+            (below, 1.5 * (1 + 1e-6), True),
         ):
-            with self.subTest(cutoff=cutoff):
-                similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), cutoff)
-                similarity.add_references(reference)
-                np.testing.assert_array_equal(similarity.matches(queries), expected)
-
-    def test_exact_half_overlap_after_normalization_passes_equality_and_rejects_smaller_cutoffs(
-        self,
-    ) -> None:
-        # given
-        for size in (32, 100):
-            query = np.r_[np.ones(size), np.zeros(size // 2)]
-            other = np.r_[np.zeros(size // 2), np.ones(size)]
-            # when / then
-            for sign in (1, -1):
-                vectors = np.stack([query, sign * other])
-                exact = sign * 0.5
-                for cutoff in (
-                    exact,
-                    np.nextafter(exact, -1.0),
-                    np.nextafter(exact, 1.0),
-                ):
-                    with self.subTest(sign=sign, cutoff=cutoff):
-                        filter_ = SpectrumSimilarityFilter(
-                            faiss.IndexFlatIP(len(query)), cutoff
-                        )
-                        self.assertEqual(filter_.accept_group(vectors), exact <= cutoff)
-                        references = SpectrumSimilarityFilter(
-                            faiss.IndexFlatIP(len(query)), cutoff
-                        )
-                        self.assertTrue(references.accept_group(vectors[:1]))
-                        self.assertEqual(
-                            references.accept_group(vectors[1:]), exact <= cutoff
-                        )
-
-    def test_identical_vectors_above_cutoffs_at_float32_error_bounds_always_conflict(
-        self,
-    ) -> None:
-        # given
-        rows = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
-        # when / then
-        for steps in range(1, 25):
-            cutoff = 1 - float(steps * np.finfo(np.float32).eps)
-            with self.subTest(cutoff=cutoff):
-                together = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), cutoff)
-                self.assertFalse(together.accept_group(rows))
-                separate = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), cutoff)
-                self.assertTrue(separate.accept_group(rows[:1]))
-                self.assertFalse(separate.accept_group(rows[1:]))
-
-    def test_zero_signal_has_zero_cosine_on_either_side_of_near_zero_cutoff(
-        self,
-    ) -> None:
-        # given
-        zero = np.zeros((1, 3), dtype=np.float32)
-        signal = np.eye(3, dtype=np.float32)[:1]
-        # when / then
-        for threshold, expected in ((-1e-9, True), (0.0, False), (1e-9, False)):
-            for reference, query in ((zero, signal), (signal, zero)):
-                with self.subTest(threshold=threshold, query=query):
-                    similarity = SpectrumSimilarityFilter(
-                        faiss.IndexFlatIP(3), threshold
-                    )
-                    self.assertTrue(similarity.accept_group(reference))
-                    np.testing.assert_array_equal(
-                        similarity.matches_normalized(query), [expected]
-                    )
-
-    def test_empty_queries_and_a_cutoff_of_one_need_no_index_search(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        index.add(np.eye(3, dtype=np.float32))
-        # when / then
-        with patch.object(
-            index,
-            "search",
-            side_effect=AssertionError("search cannot reject any candidate"),
-        ):
-            self.assertFalse(
-                SpectrumSimilarityFilter(index, 1)
-                .matches_normalized(np.eye(3, dtype=np.float32))
-                .any()
-            )
-            empty = SpectrumSimilarityFilter(index, 0.995).matches_normalized(
-                np.empty((0, 3), dtype=np.float32)
-            )
-            self.assertEqual(empty.shape, (0,))
-            self.assertEqual(empty.dtype, np.bool_)
-
-    def test_unambiguous_nearest_scores_do_not_reconstruct_indexed_spectra(
-        self,
-    ) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        index.add(np.eye(3, dtype=np.float32)[:1])
-        query = np.eye(3, dtype=np.float32)
-        # when
-        with (
-            patch.object(
-                index, "reconstruct", side_effect=AssertionError("unambiguous score")
-            ),
-            patch.object(index, "search", wraps=index.search) as search,
-        ):
-            matched = SpectrumSimilarityFilter(index, 0.8).matches_normalized(query)
-        # then
-        np.testing.assert_array_equal(matched, [True, False, False])
-        self.assertEqual(search.call_args.args[1], 1)
-
-    def test_ambiguous_neighbors_are_checked_once_in_bounded_blocks_for_every_query(
-        self,
-    ) -> None:
-        # given
-        block = COMPARISON_BLOCK_SIZE
-        index = faiss.IndexFlatIP(3)
-        cosine = np.full(2 * block + 1, 0.7999998)
-        cosine[-1] = 0.8000002
-        index.add(
-            normalize_spectra(
-                np.stack(
-                    [cosine, np.sqrt(1 - cosine**2), np.zeros_like(cosine)], axis=1
+            with self.subTest(conflicts=conflicts):
+                similarity = SpectrumSimilarityFilter(6, 0.25)
+                similarity.add_references(pair[:1])
+                nearest = (
+                    np.array([[reported]], dtype=np.float32),
+                    np.array([[0]], dtype=np.int64),
                 )
-            )
-        )
-        queries = np.repeat(np.array([[1, 0, 0]], dtype=np.float32), 2, axis=0)
-        nearest = np.full((2, 1), 0.8, dtype=np.float32), np.zeros(
-            (2, 1), dtype=np.int64
-        )
+                with patch.object(similarity.index, "search", return_value=nearest):
+                    matches = similarity.matches(pair[1:])
+                np.testing.assert_array_equal(matches, [conflicts])
+
+    def test_batch_distance_within_float32_rounding_of_the_cutoff_is_decided_exactly(
+        self,
+    ) -> None:
+        # given
+        below = rounded_cutoff_pair().reshape(2, 6)
+        tied = np.zeros((2, 6), dtype=np.float32)
+        tied[0, :2] = [1, 0.5]
+
+        # when / then
+        for pair, reported, conflicts in (
+            (tied, 1.5 * (1 - 1e-6), False),
+            (below, 1.5 * (1 + 1e-6), True),
+        ):
+            with self.subTest(conflicts=conflicts):
+                distances = np.array([[0, reported], [reported, 0]], dtype=np.float32)
+                with patch.object(faiss, "pairwise_distances", return_value=distances):
+                    grouped = SpectrumSimilarityFilter(6, 0.25).accept_group(pair)
+                    together = SpectrumSimilarityFilter(6, 0.25).accept(pair)
+                self.assertEqual(grouped, not conflicts)
+                np.testing.assert_array_equal(together, [True, not conflicts])
+
+    def test_distances_clear_of_the_cutoff_are_decided_without_exact_sums(self) -> None:
+        # given
+        reference = np.full((1, 6), 0.5, dtype=np.float32)
+        batch = np.concatenate([reference + 0.04, reference + 0.06, reference + 0.07])
+        similarity = SpectrumSimilarityFilter(6, 0.05)
+        similarity.add_references(reference)
+
+        # when
+        with patch.object(math, "fsum", side_effect=AssertionError("clear distance")):
+            matches = similarity.matches(batch)
+            accepted = similarity.accept(batch)
+
+        # then
+        np.testing.assert_array_equal(matches, [True, False, False])
+        np.testing.assert_array_equal(accepted, [False, True, False])
+
+    def test_zero_threshold_accepts_duplicates_without_any_comparison(self) -> None:
+        # given
+        duplicates = np.full((3, 1, 3), 0.25, dtype=np.float32)
+        similarity = SpectrumSimilarityFilter(3, 0)
+        forbidden = AssertionError("a zero threshold rejects nothing")
+
         # when
         with (
-            patch.object(index, "search", return_value=nearest),
-            patch.object(
-                index, "reconstruct_batch", wraps=index.reconstruct_batch
-            ) as reconstruct,
+            patch.object(similarity.index, "search", side_effect=forbidden),
+            patch.object(faiss, "pairwise_distances", side_effect=forbidden),
         ):
-            matched = SpectrumSimilarityFilter(index, 0.8).matches_normalized(queries)
+            accepted = similarity.accept(duplicates)
+            accepted_group = similarity.accept_group(duplicates)
+            matches = similarity.matches(duplicates)
+
         # then
-        np.testing.assert_array_equal(matched, [True, True])
-        sizes = [len(call.args[0]) for call in reconstruct.call_args_list]
-        self.assertLessEqual(max(sizes), block)
-        self.assertLessEqual(sum(sizes), len(cosine) * len(queries))
+        np.testing.assert_array_equal(accepted, [True, True, True])
+        self.assertTrue(accepted_group)
+        np.testing.assert_array_equal(matches, [False, False, False])
+        self.assertEqual(similarity.index.ntotal, 6)
+
+    def test_empty_index_matches_nothing_without_a_search(self) -> None:
+        # given
+        queries = np.full((3, 1, 3), 0.25, dtype=np.float32)
+        similarity = SpectrumSimilarityFilter(3, 0.05)
+
+        # when
+        with patch.object(
+            similarity.index, "search", side_effect=AssertionError("empty index")
+        ):
+            matches = similarity.matches(queries)
+
+        # then
+        np.testing.assert_array_equal(matches, [False, False, False])
+
+    def test_empty_queries_return_an_empty_boolean_mask_without_a_search(self) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(3, 0.05)
+        similarity.add_references(np.full((1, 1, 3), 0.25, dtype=np.float32))
+
+        # when
+        with patch.object(
+            similarity.index, "search", side_effect=AssertionError("no queries")
+        ):
+            matches = similarity.matches(np.empty((0, 1, 3), dtype=np.float32))
+
+        # then
+        self.assertEqual(matches.shape, (0,))
+        self.assertEqual(matches.dtype, np.bool_)
+
+    def test_threshold_of_one_rejects_every_spectrum_short_of_a_full_swing(
+        self,
+    ) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(3, 1)
+        similarity.add_references(np.zeros((1, 1, 3)))
+        batch = np.array([[[1, 1, 0]], [[1, 1, 1]], [[0, 1, 0]]], dtype=np.float32)
+
+        # when
+        accepted = similarity.accept(batch)
+
+        # then
+        np.testing.assert_array_equal(accepted, [False, True, False])
+
+    def test_rejected_candidate_does_not_exclude_a_later_spectrum(self) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(3, 0.05)
+        batch = np.array([[[0.1] * 3], [[0.14] * 3], [[0.18] * 3]])
+
+        # when
+        accepted = similarity.accept(batch)
+
+        # then
+        # The third row is within 0.05 of the rejected second row only.
+        np.testing.assert_array_equal(accepted, [True, False, True])
+        np.testing.assert_array_equal(
+            similarity.index.reconstruct_n(0, 2),
+            batch[[0, 2], 0].astype(np.float32),
+        )
 
     def test_subsequent_independent_survivor_cannot_resurrect_an_earlier_collision(
         self,
     ) -> None:
         # given
         batch = np.eye(3)[[0, 1, 0, 2, 1]]
-        similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0.9)
+        similarity = SpectrumSimilarityFilter(3, 0.05)
+
         # when
         accepted = similarity.accept(batch)
+
         # then
         np.testing.assert_array_equal(accepted, [True, True, False, True, False])
         np.testing.assert_array_equal(similarity.index.reconstruct_n(0, 3), np.eye(3))
-
-    def test_antiparallel_vectors_tie_at_minus_one_and_orthogonal_vectors_exceed_it(
-        self,
-    ) -> None:
-        # given
-        vectors = np.array([[1, 1], [-1, -1], [1, -1], [0, 0]], dtype=np.float32)
-        # when / then
-        for threshold in (-1.0, np.nextafter(-1.0, 0.0)):
-            with self.subTest(threshold=threshold):
-                batched = SpectrumSimilarityFilter(faiss.IndexFlatIP(2), threshold)
-                separate = SpectrumSimilarityFilter(faiss.IndexFlatIP(2), threshold)
-                self.assertTrue(batched.accept_group(vectors[:2]))
-                self.assertTrue(separate.accept_group(vectors[:1]))
-                np.testing.assert_array_equal(
-                    separate.matches_normalized(normalize_spectra(vectors)),
-                    [True, False, True, True],
-                )
-
-    def test_strict_cosine_boundaries_agree_for_queries_and_atomic_pairs(self) -> None:
-        # given
-        query = np.r_[np.ones(16), np.zeros(4)]
-        neighbor = np.r_[np.zeros(4), np.ones(16)]
-        # Sixteen unit entries in each spectrum, twelve shared coordinates.
-        for sign in (-1, 1):
-            cosine = sign * 12 / 16
-            vectors = np.stack([query, sign * neighbor])
-            # when / then
-            for threshold, matches in (
-                (np.nextafter(cosine, -1.0), True),
-                (cosine, False),
-                (np.nextafter(cosine, 1.0), False),
-            ):
-                with self.subTest(threshold=threshold):
-                    batched = SpectrumSimilarityFilter(faiss.IndexFlatIP(20), threshold)
-                    indexed = SpectrumSimilarityFilter(faiss.IndexFlatIP(20), threshold)
-                    self.assertEqual(batched.accept_group(vectors), not matches)
-                    self.assertTrue(indexed.accept_group(vectors[:1]))
-                    np.testing.assert_array_equal(
-                        indexed.matches_normalized(normalize_spectra(vectors)),
-                        [True, matches],
-                    )
-
-    def test_empty_index_adds_normalized_float32_vectors_without_a_search(
-        self,
-    ) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        similarity_filter = SpectrumSimilarityFilter(index, 0.8)
-        spectra = np.array([[[0, 3, 4]], [[1e-30, 0, 0]]], dtype=np.float64)
-
-        # when
-        with (
-            patch.object(index, "search", wraps=index.search) as search,
-            patch.object(index, "add", wraps=index.add) as add,
-        ):
-            accepted = similarity_filter.accept(spectra)
-
-        # then
-        search.assert_not_called()
-        vectors = add.call_args.args[0]
-        self.assertEqual(vectors.dtype, np.float32)
-        np.testing.assert_array_equal(
-            vectors, np.array([[0, 0.6, 0.8], [1, 0, 0]], dtype=np.float32)
-        )
-        np.testing.assert_array_equal(accepted, [True, True])
-
-    def test_each_neighbor_above_the_threshold_rejects_a_candidate(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        similarity_filter = SpectrumSimilarityFilter(index, 0.9)
-        similarity_filter.accept(np.array([[[1.0, 0.0, 0.0]]]))
-        batch = np.array([[[0.98, 0.02, 0]], [[0.96, 0.04, 0]], [[0, 1, 0]]])
-
-        # when
-        accepted = similarity_filter.accept(batch)
-
-        # then
-        np.testing.assert_array_equal(accepted, [False, False, True])
-        self.assertEqual(index.ntotal, 2)
-
-    def test_rejected_candidate_does_not_exclude_a_later_spectrum(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        similarity_filter = SpectrumSimilarityFilter(index, 0.7)
-        batch = np.array([[[1, 0, 0]], [[4, 3, 0]], [[3, 4, 0]]])
-
-        # when
-        accepted = similarity_filter.accept(batch)
-
-        # then
-        np.testing.assert_array_equal(accepted, [True, False, True])
-        np.testing.assert_allclose(
-            index.reconstruct_n(0, 2), [[1, 0, 0], [0.6, 0.8, 0]]
-        )
-
-    def test_scores_equal_to_the_threshold_are_allowed_in_both_searches(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        similarity_filter = SpectrumSimilarityFilter(index, 0.0)
-        batch = np.array([[[1, 0, 0]], [[0, 1, 0]], [[0, 0, 0]]])
-
-        # when
-        first = similarity_filter.accept(batch)
-        second = similarity_filter.accept(np.array([[[0, 0, 1]], [[0, 1, 0]]]))
-
-        # then
-        np.testing.assert_array_equal(first, [True, True, True])
-        np.testing.assert_array_equal(second, [True, False])
-        np.testing.assert_array_equal(index.reconstruct(2), [0, 0, 0])
 
     def test_one_large_batch_and_multiple_calls_keep_the_same_rows(self) -> None:
         # given
@@ -502,8 +403,8 @@ class TestSpectrumSimilarityFilter(unittest.TestCase):
         expected = np.zeros(len(batch), dtype=bool)
         expected[0] = True
         expected[boundary + 2] = True
-        one_batch = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
-        multiple_batches = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.995)
+        one_batch = SpectrumSimilarityFilter(6, 0.05)
+        multiple_batches = SpectrumSimilarityFilter(6, 0.05)
 
         # when
         together = one_batch.accept(batch)
@@ -515,155 +416,149 @@ class TestSpectrumSimilarityFilter(unittest.TestCase):
         np.testing.assert_array_equal(together, expected)
         np.testing.assert_array_equal(separate, expected)
 
-    def test_empty_batch_leaves_the_index_empty(self) -> None:
+    def test_large_batch_is_compared_in_blocks_of_bounded_size(self) -> None:
         # given
-        index = faiss.IndexFlatIP(3)
-        similarity_filter = SpectrumSimilarityFilter(index, 0.99)
+        boundary = COMPARISON_BLOCK_SIZE
+        batch = np.zeros((boundary + 10, 2, 3))
+        batch[: boundary + 2, :, 0] = 1
+        batch[boundary + 2 :, :, 1] = 1
+        similarity = SpectrumSimilarityFilter(6, 0.05)
 
         # when
-        accepted = similarity_filter.accept(np.empty((0, 1, 3)))
+        with patch.object(
+            faiss, "pairwise_distances", wraps=faiss.pairwise_distances
+        ) as compare:
+            similarity.accept(batch)
 
         # then
-        np.testing.assert_array_equal(accepted, np.empty(0, dtype=bool))
-        self.assertEqual(index.ntotal, 0)
-
-    def test_invalid_thresholds_and_nonfinite_spectra_raise_value_error(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-
-        # when / then
-        for threshold in (None, -1.1, 1.1, True, "0.5", float("nan")):
-            with (
-                self.subTest(threshold=threshold),
-                self.assertRaises(ValueError) as error,
-            ):
-                SpectrumSimilarityFilter(index, threshold)
-            self.assertEqual(
-                str(error.exception),
-                "closest_neighbor_threshold must be between -1 and 1.",
-            )
-        with self.assertRaises(ValueError) as error:
-            SpectrumSimilarityFilter(index, 0.995).accept(np.array([[[0, 1, np.nan]]]))
+        # Two rows of the second block already match the index and drop out.
         self.assertEqual(
-            str(error.exception), "Spectrum similarity requires finite R/T/A values."
+            [len(call.args[0]) for call in compare.call_args_list], [boundary, 8]
         )
 
-    def test_group_conflicts_never_partially_insert_and_queries_leave_the_index_unchanged(
+    def test_decisions_agree_with_float64_differences_for_clustered_spectra(
         self,
     ) -> None:
         # given
-        filter_ = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0.9)
+        random_generator = np.random.default_rng(7)
+        centers = random_generator.random((40, 4, 3))
+        noise = random_generator.normal(0, 0.03, (600, 4, 3))
+        spectra = centers[random_generator.integers(0, 40, 600)] + noise
+        spectra = spectra.astype(np.float32)
+        queries = centers + random_generator.normal(0, 0.03, centers.shape)
+        queries = queries.astype(np.float32)
+        threshold = 0.03
+        kept = greedily_kept_rows(spectra, threshold)
+        expected = np.zeros(len(spectra), dtype=bool)
+        expected[kept] = True
+        closest = pairwise_mean_absolute_differences(queries, spectra[kept]).min(axis=1)
+        self.assertTrue(100 < len(kept) < 500)
+        self.assertTrue(0 < (closest < threshold).sum() < len(queries))
+        similarity = SpectrumSimilarityFilter(12, threshold)
+
+        # when
+        accepted = similarity.accept(spectra)
+        matches = similarity.matches(queries)
+
+        # then
+        np.testing.assert_array_equal(accepted, expected)
+        np.testing.assert_array_equal(matches, closest < threshold)
+        self.assertEqual(similarity.index.ntotal, len(kept))
+
+    def test_empty_batch_leaves_the_index_empty(self) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(3, 0.05)
+
+        # when
+        accepted = similarity.accept(np.empty((0, 1, 3)))
+
+        # then
+        self.assertEqual(accepted.shape, (0,))
+        self.assertEqual(accepted.dtype, np.bool_)
+        self.assertEqual(similarity.index.ntotal, 0)
+
+    def test_nonfinite_spectra_raise_value_error_and_leave_the_index_empty(
+        self,
+    ) -> None:
+        # given
+        # 1e300 is finite as float64 but overflows the float32 values compared.
+        values = (np.nan, np.inf, 1e300)
+
+        # when / then
+        for value in values:
+            similarity = SpectrumSimilarityFilter(3, 0.05)
+            for method in (
+                similarity.accept,
+                similarity.accept_group,
+                similarity.add_references,
+                similarity.matches,
+            ):
+                with (
+                    self.subTest(value=value, method=method.__name__),
+                    np.errstate(over="ignore"),
+                    self.assertRaises(ValueError) as error,
+                ):
+                    method(np.array([[[0, 1, value]]]))
+                self.assertEqual(
+                    str(error.exception),
+                    "Spectrum similarity requires finite R/T/A values.",
+                )
+            self.assertEqual(similarity.index.ntotal, 0)
+
+    def test_group_conflicts_never_partially_insert_and_queries_leave_index_unchanged(
+        self,
+    ) -> None:
+        # given
+        similarity = SpectrumSimilarityFilter(3, 0.05)
         examples = np.eye(3)[:, None, :]
 
         # when
-        internal_conflict = filter_.accept_group(examples[[0, 0]])
-        valid_pair = filter_.accept_group(examples[[1, 2]])
-        prior_conflict = filter_.accept_group(examples[[0, 2]])
-        matches = filter_.matches_normalized(normalize_spectra(examples))
+        internal_conflict = similarity.accept_group(examples[[0, 0]])
+        valid_pair = similarity.accept_group(examples[[1, 2]])
+        prior_conflict = similarity.accept_group(examples[[0, 2]])
+        matches = similarity.matches(examples)
 
         # then
         self.assertFalse(internal_conflict)
         self.assertTrue(valid_pair)
         self.assertFalse(prior_conflict)
         np.testing.assert_array_equal(matches, [False, True, True])
+        self.assertEqual(similarity.index.ntotal, 2)
         np.testing.assert_array_equal(
-            filter_.index.reconstruct_n(0, 2), np.eye(3)[[1, 2]]
+            similarity.index.reconstruct_n(0, 2), np.eye(3)[[1, 2]]
         )
 
-    def test_identical_stored_spectra_match_immediately_below_one_and_pass_at_one(
+    def test_references_are_stored_without_filtering_and_any_of_them_can_match(
         self,
     ) -> None:
         # given
-        spectrum = np.full((1, 111, 3), 0.333, dtype=np.float32)
-        duplicate = np.repeat(spectrum, 2, axis=0)
+        references = np.array([[[0.2] * 3], [[0.2] * 3], [[0.8] * 3]])
+        queries = np.array([[[0.79] * 3], [[0.5] * 3], [[0.21] * 3]])
+        similarity = SpectrumSimilarityFilter(3, 0.05)
 
-        # when / then
-        for threshold, expected in ((np.nextafter(1.0, 0.0), False), (1.0, True)):
-            with self.subTest(threshold=threshold):
-                together = SpectrumSimilarityFilter(faiss.IndexFlatIP(333), threshold)
-                separate = SpectrumSimilarityFilter(faiss.IndexFlatIP(333), threshold)
-                np.testing.assert_array_equal(
-                    together.accept(duplicate), [True, expected]
-                )
-                self.assertTrue(separate.accept(spectrum)[0])
-                self.assertEqual(separate.accept_group(spectrum), expected)
-                self.assertEqual(
-                    separate.matches_normalized(normalize_spectra(spectrum))[0],
-                    not expected,
-                )
+        # when
+        similarity.add_references(references[:2])
+        similarity.add_references(references[2:])
+        matches = similarity.matches(queries)
 
-    def test_neighbor_just_below_threshold_is_accepted_in_both_comparisons(
+        # then
+        self.assertEqual(similarity.index.ntotal, 3)
+        np.testing.assert_array_equal(matches, [True, False, True])
+
+    def test_strided_and_column_major_inputs_are_compared_like_contiguous_rows(
         self,
     ) -> None:
         # given
-        first = np.array([[1, 0, 0]], dtype=np.float32)
-        other = np.array([[0.8, 0.6, 0]], dtype=np.float32)
-        threshold = 0.8000001
+        rows = np.array([[[0.1, 0.2, 0.7]], [[0.9, 0.05, 0.05]], [[0.11, 0.2, 0.69]]])
+        strided = np.repeat(rows, 2, axis=0)[::2]
+        column_major = np.asfortranarray(rows)
+        self.assertFalse(strided.flags.c_contiguous)
 
         # when / then
-        batch_filter = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), threshold)
-        self.assertTrue(batch_filter.accept_group(np.vstack([first, other])))
-        indexed_filter = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), threshold)
-        self.assertTrue(indexed_filter.accept_group(first))
-        self.assertTrue(indexed_filter.accept_group(other))
-
-    def test_zero_candidate_has_zero_cosine_against_indexed_reference(self) -> None:
-        # given
-        similarity_filter = SpectrumSimilarityFilter(faiss.IndexFlatIP(3), 0)
-        similarity_filter.accept_group(np.eye(3)[:1])
-
-        # when / then
-        self.assertTrue(similarity_filter.accept_group(np.zeros((1, 3))))
-
-    def test_roundoff_in_nearest_neighbor_ranking_does_not_hide_an_above_threshold_match(
-        self,
-    ) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        cosine = np.array([0.8000002, 0.7999998])
-        index.add(
-            normalize_spectra(
-                np.stack([cosine, np.sqrt(1 - cosine**2), np.zeros(2)], axis=1)
+        for batch in (strided, column_major):
+            similarity = SpectrumSimilarityFilter(3, 0.05)
+            np.testing.assert_array_equal(similarity.accept(batch), [True, True, False])
+            np.testing.assert_array_equal(
+                similarity.index.reconstruct_n(0, 2),
+                rows[:2, 0].astype(np.float32),
             )
-        )
-        similarity_filter = SpectrumSimilarityFilter(index, 0.8)
-        ambiguous_nearest = (
-            np.array([[0.8]], dtype=np.float32),
-            np.array([[1]], dtype=np.int64),
-        )
-
-        # when
-        with patch.object(index, "search", return_value=ambiguous_nearest):
-            matches = similarity_filter.matches_normalized(
-                np.array([[1, 0, 0]], dtype=np.float32)
-            )
-
-        # then
-        np.testing.assert_array_equal(matches, [True])
-
-    def test_near_threshold_matches_are_refined_for_later_batch_rows(self) -> None:
-        # given
-        vectors = np.zeros((3, 21), dtype=np.float32)
-        vectors[0, -1] = 1
-        vectors[1, :16] = 1
-        vectors[2, 4:20] = 1
-        similarity = SpectrumSimilarityFilter(
-            faiss.IndexFlatIP(21), np.nextafter(0.75, 0.0)
-        )
-        # when
-        accepted = similarity.accept(vectors)
-        # then
-        np.testing.assert_array_equal(accepted, [True, True, False])
-
-    def test_multiple_near_threshold_references_each_use_their_own_norm(self) -> None:
-        # given
-        index = faiss.IndexFlatIP(3)
-        reference = normalize_spectra(np.array([[0.8, 0.6, 0]]))
-        index.add(np.vstack([reference, reference]))
-        similarity = SpectrumSimilarityFilter(index, 0.8000001)
-        # when
-        matches = similarity.matches_normalized(
-            np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
-        )
-        # then
-        np.testing.assert_array_equal(matches, [False])

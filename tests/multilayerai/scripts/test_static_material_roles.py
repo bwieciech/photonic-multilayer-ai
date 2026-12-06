@@ -42,7 +42,7 @@ class TestStaticMaterialRoles(unittest.TestCase):
             num_validation_structures=8,
             num_test_structures=8,
             max_chunk_size=4,
-            closest_neighbor_threshold=None,
+            min_mean_absolute_difference=None,
         )
 
     def test_both_roles_restrict_stacks_across_splits_and_preserve_vocabulary(

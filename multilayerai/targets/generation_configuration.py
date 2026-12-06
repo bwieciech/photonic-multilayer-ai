@@ -6,9 +6,14 @@ from typing import Any, Dict, Optional, Set, Tuple, Union
 import numpy as np
 import torch
 
+from multilayerai.configuration.dataset_configuration import (
+    validate_max_consecutive_rejected_batches,
+)
 from multilayerai.dataset.dataset_type import DatasetType
+from multilayerai.dataset.spectrum_similarity_filter import (
+    validate_min_mean_absolute_difference,
+)
 from multilayerai.targets.parameter_bounds import TargetParameterBounds
-
 
 DEFAULT_MAX_CHUNK_SIZE: int = 2**14
 DEFAULT_HARD_EDGE_FRACTION: float = 0.20
@@ -319,7 +324,8 @@ class TargetDatasetGenerationConfig:
     hard_edge_fraction: float = DEFAULT_HARD_EDGE_FRACTION
     strict_thickness_max_um: Optional[float] = None
     tmm_device: str = "cpu"
-    closest_neighbor_threshold: Optional[float] = None
+    min_mean_absolute_difference: Optional[float] = None
+    max_consecutive_rejected_batches: Optional[int] = None
 
     def __init__(
         self,
@@ -339,7 +345,8 @@ class TargetDatasetGenerationConfig:
         parameter_bounds: Union[
             TargetParameterBounds, _UnsetParameterBounds
         ] = _UNSET_PARAMETER_BOUNDS,
-        closest_neighbor_threshold: Optional[float] = None,
+        min_mean_absolute_difference: Optional[float] = None,
+        max_consecutive_rejected_batches: Optional[int] = None,
     ) -> None:
         resolved_family_parameter_bounds = _resolve_constructor_family_parameter_bounds(
             family_parameter_bounds=family_parameter_bounds,
@@ -361,7 +368,10 @@ class TargetDatasetGenerationConfig:
         )
         object.__setattr__(self, "max_chunk_size", max_chunk_size)
         object.__setattr__(
-            self, "closest_neighbor_threshold", closest_neighbor_threshold
+            self, "min_mean_absolute_difference", min_mean_absolute_difference
+        )
+        object.__setattr__(
+            self, "max_consecutive_rejected_batches", max_consecutive_rejected_batches
         )
         object.__setattr__(self, "seed", seed)
         object.__setattr__(self, "hard_edge_fraction", hard_edge_fraction)
@@ -385,7 +395,8 @@ class TargetDatasetGenerationConfig:
             "input_dataset_path",
             "standalone_dataset_metadata",
             "max_chunk_size",
-            "closest_neighbor_threshold",
+            "min_mean_absolute_difference",
+            "max_consecutive_rejected_batches",
             "seed",
             "hard_edge_fraction",
             "strict_thickness_max_um",
@@ -422,7 +433,10 @@ class TargetDatasetGenerationConfig:
             standalone_dataset_metadata=standalone_metadata,
             max_chunk_size=raw_config.get("max_chunk_size", DEFAULT_MAX_CHUNK_SIZE),
             seed=raw_config.get("seed", 123),
-            closest_neighbor_threshold=raw_config.get("closest_neighbor_threshold"),
+            min_mean_absolute_difference=raw_config.get("min_mean_absolute_difference"),
+            max_consecutive_rejected_batches=raw_config.get(
+                "max_consecutive_rejected_batches"
+            ),
             hard_edge_fraction=raw_config.get(
                 "hard_edge_fraction", DEFAULT_HARD_EDGE_FRACTION
             ),
@@ -442,13 +456,9 @@ class TargetDatasetGenerationConfig:
 
     def validate(self) -> None:
         self.family_counts.validate()
-        threshold = self.closest_neighbor_threshold
-        if threshold is not None and (
-            not _is_real_number(threshold) or not -1 <= threshold <= 1
-        ):
-            raise ValueError(
-                "closest_neighbor_threshold must be a finite cosine similarity in [-1, 1] or null."
-            )
+        if self.min_mean_absolute_difference is not None:
+            validate_min_mean_absolute_difference(self.min_mean_absolute_difference)
+        validate_max_consecutive_rejected_batches(self.max_consecutive_rejected_batches)
         if not isinstance(self.family_parameter_bounds, TargetParameterBounds):
             raise ValueError("family_parameter_bounds must use TargetParameterBounds.")
         self.family_parameter_bounds.validate()

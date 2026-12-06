@@ -1,10 +1,8 @@
-from contextlib import closing
 import json
 import os
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-import faiss
 import h5py
 import numpy as np
 from numpy.typing import NDArray
@@ -64,7 +62,7 @@ def spectrum_blocks(
 
 def recorded_threshold(reader: h5py.File) -> float | None:
     config = json.loads(reader.attrs.get("generator_config_json", "{}"))
-    return config.get("closest_neighbor_threshold")
+    return config.get("min_mean_absolute_difference")
 
 
 def audit_upstream_overlap(
@@ -109,21 +107,20 @@ def audit_upstream_overlap(
                 if threshold is None:
                     report["status"] = "threshold_unspecified"
                     continue
-                index = faiss.IndexFlatIP(3 * len(grid))
-                with closing(SpectrumSimilarityFilter(index, threshold)) as similarity:
-                    for split in (DatasetType.TRAIN, DatasetType.VALIDATION):
-                        for spectra in spectrum_blocks(source, split):
-                            similarity.add_references(spectra)
-                    matching_rows = 0
-                    audited_rows = 0
-                    for spectra in spectrum_blocks(test, DatasetType.TEST):
-                        matching_rows += int(similarity.matches(spectra).sum())
-                        audited_rows += len(spectra)
+                similarity = SpectrumSimilarityFilter(3 * len(grid), threshold)
+                for split in (DatasetType.TRAIN, DatasetType.VALIDATION):
+                    for spectra in spectrum_blocks(source, split):
+                        similarity.add_references(spectra)
+                matching_rows = 0
+                audited_rows = 0
+                for spectra in spectrum_blocks(test, DatasetType.TEST):
+                    matching_rows += int(similarity.matches(spectra).sum())
+                    audited_rows += len(spectra)
                 report.update(
                     status="overlap_found" if matching_rows else "clear",
-                    closest_neighbor_threshold=threshold,
+                    min_mean_absolute_difference=threshold,
                     matching_test_rows=matching_rows,
                     audited_test_rows=audited_rows,
-                    reference_rows=index.ntotal,
+                    reference_rows=similarity.index.ntotal,
                 )
     return reports

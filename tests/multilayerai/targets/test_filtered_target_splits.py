@@ -17,6 +17,9 @@ from multilayerai.targets.generation_configuration import (
     TargetDatasetGenerationConfig,
     TargetFamilyCounts,
 )
+from tests.multilayerai.testutils.spectrum_differences import (
+    pairwise_mean_absolute_differences,
+)
 
 
 class TestFilteredTargetSplits(unittest.TestCase):
@@ -44,7 +47,7 @@ class TestFilteredTargetSplits(unittest.TestCase):
             self.output,
             TargetFamilyCounts(counts, counts, counts),
             input_dataset_path=source,
-            closest_neighbor_threshold=0.99999,
+            min_mean_absolute_difference=0.01,
             max_chunk_size=1,
             hard_edge_fraction=0.5,
         )
@@ -63,7 +66,7 @@ class TestFilteredTargetSplits(unittest.TestCase):
             self.assertEqual(reader.attrs["source_dataset_id"], "static-source")
             self.assertEqual(reader.attrs["num_rows"], 12)
             settings = json.loads(reader.attrs["generator_config_json"])
-            self.assertEqual(settings["closest_neighbor_threshold"], 0.99999)
+            self.assertEqual(settings["min_mean_absolute_difference"], 0.01)
             for split in DatasetType:
                 self.assertEqual(reader[split.name].attrs["num_rows"], 4)
                 chunks = list(reader[f"{split.name}/num_layers=None"].values())
@@ -87,9 +90,9 @@ class TestFilteredTargetSplits(unittest.TestCase):
                 self.assertEqual(pairs[0][0], pairs[1][0])
                 self.assertNotEqual(pairs[0][1], pairs[1][1])
         vectors = np.stack(spectra)
-        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-        scores = vectors @ vectors.T
-        self.assertLessEqual(scores[np.triu_indices(len(scores), 1)].max(), 0.99999)
+        differences = pairwise_mean_absolute_differences(vectors, vectors)
+        closest = differences[np.triu_indices(len(vectors), 1)].min()
+        self.assertGreaterEqual(closest, 0.01)
 
     def test_impossible_retention_quota_keeps_previous_file_and_reports_split_and_layer(
         self,
@@ -147,14 +150,18 @@ class TestFilteredTargetSplits(unittest.TestCase):
         self,
     ) -> None:
         # given / when / then
-        for threshold in (True, "0.9", np.nan, np.inf, 1.01, -1.01):
+        for threshold in (True, "0.9", np.nan, np.inf, 1.01, -0.01):
             with (
                 self.subTest(threshold=threshold),
-                self.assertRaisesRegex(ValueError, "closest_neighbor_threshold"),
+                self.assertRaises(ValueError) as error,
             ):
-                replace(self.config, closest_neighbor_threshold=threshold).validate()
+                replace(self.config, min_mean_absolute_difference=threshold).validate()
+            self.assertEqual(
+                str(error.exception),
+                "min_mean_absolute_difference must be a number in [0, 1].",
+            )
 
-    def test_json_preserves_inclusive_cosine_endpoints_and_disabled_threshold(
+    def test_json_preserves_inclusive_endpoints_and_disabled_threshold(
         self,
     ) -> None:
         # given
@@ -166,14 +173,58 @@ class TestFilteredTargetSplits(unittest.TestCase):
         )
         # when / then
         self.assertIsNone(
-            TargetDatasetGenerationConfig.from_dict(settings).closest_neighbor_threshold
+            TargetDatasetGenerationConfig.from_dict(
+                settings
+            ).min_mean_absolute_difference
         )
-        for threshold in (-1, -0.25, 0, 0.995, 1, None):
+        for threshold in (0, 0.05, 1, None):
             with self.subTest(threshold=threshold):
                 config = TargetDatasetGenerationConfig.from_dict(
-                    dict(settings, closest_neighbor_threshold=threshold)
+                    dict(settings, min_mean_absolute_difference=threshold)
                 )
-                self.assertEqual(config.closest_neighbor_threshold, threshold)
+                self.assertEqual(config.min_mean_absolute_difference, threshold)
+
+    def test_rejection_limit_defaults_to_disabled_and_json_can_set_or_disable_it(
+        self,
+    ) -> None:
+        # given
+        settings = dict(
+            input_dataset_path=self.config.input_dataset_path,
+            refractive_indices_dir=self.directory.name,
+            output_dataset_path=self.output,
+            family_counts=self.config.family_counts.to_dict(),
+        )
+
+        # when
+        limits = [
+            TargetDatasetGenerationConfig.from_dict(
+                dict(settings, **overrides)
+            ).max_consecutive_rejected_batches
+            for overrides in (
+                {},
+                {"max_consecutive_rejected_batches": 250},
+                {"max_consecutive_rejected_batches": None},
+            )
+        ]
+
+        # then
+        self.assertIsNone(self.config.max_consecutive_rejected_batches)
+        self.assertEqual(limits, [None, 250, None])
+
+    def test_rejection_limit_rejects_values_that_are_not_positive_integers(
+        self,
+    ) -> None:
+        # given / when / then
+        for limit in (0, -1, 2.5, True, "100"):
+            with (
+                self.subTest(limit=limit),
+                self.assertRaises(ValueError) as error,
+            ):
+                replace(self.config, max_consecutive_rejected_batches=limit).validate()
+            self.assertEqual(
+                str(error.exception),
+                "max_consecutive_rejected_batches must be a positive integer or null.",
+            )
 
     def test_synthetic_training_row_conflicting_with_test_retention_exhausts_family_quota(
         self,
@@ -185,6 +236,7 @@ class TestFilteredTargetSplits(unittest.TestCase):
             family_counts=TargetFamilyCounts(
                 replace(counts, f6_rows=1), counts, replace(counts, retention_rows=1)
             ),
+            max_consecutive_rejected_batches=7,
         )
         with h5py.File(config.input_dataset_path) as source:
             held_out = source["TEST/num_layers=2/chunk_idx=0/RTA"][0]
@@ -194,9 +246,12 @@ class TestFilteredTargetSplits(unittest.TestCase):
             patch.object(
                 target_generation.F6NarrowPeakFamily, "render", return_value=held_out
             ),
-            self.assertRaisesRegex(
-                RuntimeError, "F6.*TRAIN: requested 1, accepted 0, attempted 100"
-            ),
+            self.assertRaises(RuntimeError) as error,
         ):
             generate_target_dataset(config)
+        self.assertEqual(
+            str(error.exception),
+            "No distinct F6 proposals in 7 consecutive batches for TRAIN: "
+            "requested 1, accepted 0, attempted 7.",
+        )
         self.assertFalse(os.path.exists(self.output))

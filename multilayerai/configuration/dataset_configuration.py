@@ -26,7 +26,8 @@ class DatasetConfiguration:
     num_training_structures: int = 10_000
     num_validation_structures: int = 1_000
     num_test_structures: int = 0
-    closest_neighbor_threshold: Optional[float] = 0.995
+    min_mean_absolute_difference: Optional[float] = 0.05
+    max_consecutive_rejected_batches: Optional[int] = None
     random_seed: Optional[int] = 123
     layer_counts_by_split: Optional[Dict[str, Dict[str, int]]] = None
     thin_film_materials: Optional[List[str]] = None
@@ -34,9 +35,11 @@ class DatasetConfiguration:
 
     @classmethod
     def from_dict(cls, settings: Dict[str, Any]) -> "DatasetConfiguration":
-        if "max_num_neighbors_above_threshold" in settings:
-            raise ValueError(
-                "Remove max_num_neighbors_above_threshold from the dataset configuration. "
-                "closest_neighbor_threshold alone controls spectrum similarity."
-            )
         return cls(**settings)
+
+
+def validate_max_consecutive_rejected_batches(limit: Optional[int]) -> None:
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError(
+            "max_consecutive_rejected_batches must be a positive integer or null."
+        )

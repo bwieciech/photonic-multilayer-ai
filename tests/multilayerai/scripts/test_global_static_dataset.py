@@ -14,6 +14,9 @@ from multilayerai.configuration.dataset_configuration import (
 )
 from multilayerai.dataset.dataset_type import DatasetType
 from multilayerai.scripts import generate_static_dataset
+from tests.multilayerai.testutils.spectrum_differences import (
+    pairwise_mean_absolute_differences,
+)
 
 
 class TestGlobalStaticDataset(unittest.TestCase):
@@ -43,7 +46,7 @@ class TestGlobalStaticDataset(unittest.TestCase):
             num_layers_hi=3,
             max_chunk_size=3,
             random_seed=None,
-            closest_neighbor_threshold=None,
+            min_mean_absolute_difference=None,
         )
         wavelengths = [1.0, 1.5]
 
@@ -186,7 +189,7 @@ class TestGlobalStaticDataset(unittest.TestCase):
             self.assertEqual(file.attrs["num_rows"], 11)
             metadata = json.loads(file.attrs["generator_config_json"])
             self.assertEqual(metadata["layer_counts_by_split"], quotas)
-            self.assertEqual(metadata["closest_neighbor_threshold"], 0.995)
+            self.assertEqual(metadata["min_mean_absolute_difference"], 0.05)
             self.assertEqual(metadata["random_seed"], config.random_seed)
             self.assertTrue(file.attrs["dataset_id"])
             for split in DatasetType:
@@ -217,9 +220,9 @@ class TestGlobalStaticDataset(unittest.TestCase):
         self.assertEqual(all_identifiers.count(0), 1)
         self.assertEqual(proposed, 12)
         vectors = np.array(all_rows, dtype=np.float64).reshape(11, -1)
-        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-        scores = (vectors @ vectors.T)[np.triu_indices(11, k=1)]
-        self.assertLessEqual(float(scores.max()), config.closest_neighbor_threshold)
+        differences = pairwise_mean_absolute_differences(vectors, vectors)
+        closest = differences[np.triu_indices(11, k=1)].min()
+        self.assertGreaterEqual(float(closest), config.min_mean_absolute_difference)
 
     def test_empty_splits_have_zero_rows_and_no_chunks(self) -> None:
         # given

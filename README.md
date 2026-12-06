@@ -36,12 +36,14 @@ multilayer-generate-static --config-path configs/datasets/static.json
 #### Spectrum filtering and layer counts
 
 The generator compares each candidate's flattened R/T/A spectrum with every previously accepted spectrum, across
-all layer counts and splits, including earlier acceptances in the current batch. It rejects a candidate when its
-closest neighbor has cosine similarity strictly above `closest_neighbor_threshold` (default `0.995`). Equality passes.
-Set the threshold to `null` to disable filtering. A strict threshold can exhaust the distinct spectra available for a
-requested quota.
-While filtering, the generator retains the original float32 spectra in a temporary file to resolve comparisons
-close to the cutoff.
+all layer counts and splits, including earlier acceptances in the current batch. It rejects a candidate when the mean
+absolute difference from its closest neighbor, taken over all wavelengths and channels, is strictly below
+`min_mean_absolute_difference` (default `0.05`). Equality passes. With the default, any two accepted spectra differ by
+at least five percentage points on average.
+Set the threshold to `null` to disable filtering. A large threshold can exhaust the distinct spectra available for a
+requested quota. The generator then keeps sampling without a limit, because `max_consecutive_rejected_batches` defaults
+to `null`; its progress output shows how many spectra each layer count has accepted. To make generation fail instead,
+set the key to the number of consecutive batches that may add no spectrum for a layer count.
 
 The static configuration sets exact quotas for each finite-layer count in `layer_counts_by_split`. The quotas for
 `TRAIN`, `VALIDATION`, and `TEST` must sum to `num_training_structures`, `num_validation_structures`, and
@@ -178,11 +180,11 @@ a target-only HDF5 dataset using the static dataset's material vocabulary and wa
 
 ### Configure the target dataset
 
-The default target configuration matches the static split sizes. In each split, 25% of the spectra are absorptance
-notches (`F4a`), 25% have two high-absorptance bands (`F4b`), and 50% come from the corresponding static split
-(`retention`). To change the mix for an experiment, edit the row counts under `family_counts.TRAIN`,
-`family_counts.VALIDATION`, and `family_counts.TEST` independently in [targets.json](configs/datasets/targets.json).
-Use `0` for any target type you want to omit from a split.
+The default target configuration matches the static split sizes. In each split, 50% of the spectra come from the
+corresponding static split (`retention`). The other 50% is divided almost equally among five synthetic types, about
+10% each: `F3`, `F4a`, `F4b`, `F5`, and `F6`. To change the mix for an experiment, edit the row counts under
+`family_counts.TRAIN`, `family_counts.VALIDATION`, and `family_counts.TEST` independently in
+[targets.json](configs/datasets/targets.json). Use `0` for any target type you want to omit from a split.
 
 | Configuration key | Target spectrum                                                                                          |
 |-------------------|----------------------------------------------------------------------------------------------------------|
@@ -199,9 +201,12 @@ Use `0` for any target type you want to omit from a split.
 
 The absorptance profiles (`F1` through `F4b`, plus `F6`) have zero transmittance, so reflectance is one minus
 absorptance. When the generator produces hard-edged and smooth versions of a target, both belong to the same split.
-The default recipe sets `closest_neighbor_threshold` to `null` to preserve these pairs. To enforce spectral separation
+The default recipe sets `min_mean_absolute_difference` to `null` to preserve these pairs. To enforce spectral separation
 across all target rows too, set a numeric threshold.
 Both members of a proposed pair must satisfy it against each other and previously accepted rows.
+`max_consecutive_rejected_batches` also defaults to `null`, so generation keeps sampling without a limit. To make it
+fail when a family runs out of distinct rows in a split, set the key to the number of consecutive batches that may add
+no row.
 Target subsampling retains the entire available TEST split by default. Use `--test-rows` to select a different count.
 
 When an inverse checkpoint was initialized from another dataset, its final TEST report includes an overlap audit

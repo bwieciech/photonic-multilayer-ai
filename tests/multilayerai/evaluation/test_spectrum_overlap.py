@@ -14,17 +14,17 @@ from multilayerai.evaluation.spectrum_overlap import (
     spectrum_blocks,
 )
 from tests.multilayerai.testutils.target_dataset_fixtures import (
-    float32_cutoff_pair,
+    rounded_cutoff_pair,
     write_minimal_target_dataset,
 )
 
 
 class TestUpstreamOverlap(unittest.TestCase):
-    def test_upstream_audit_detects_overlap_hidden_by_float32_normalization(
+    def test_upstream_audit_detects_overlap_hidden_by_float_rounding(
         self,
     ) -> None:
         # given
-        pair = float32_cutoff_pair()
+        pair = rounded_cutoff_pair()
         for path in (self.source, self.target):
             write_minimal_target_dataset(
                 path, num_wavelengths=2, train_chunk_rows=[1], validation_chunk_rows=[1]
@@ -33,7 +33,7 @@ class TestUpstreamOverlap(unittest.TestCase):
             source["TRAIN/num_layers=None/chunk_idx=0/RTA"][0] = pair[0]
             source["VALIDATION/num_layers=None/chunk_idx=0/RTA"][0] = [0, 1, 0]
             source.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.995}
+                {"min_mean_absolute_difference": 0.25}
             )
         with h5py.File(self.target, "r+") as target:
             target.copy("VALIDATION", "TEST")
@@ -99,7 +99,7 @@ class TestUpstreamOverlap(unittest.TestCase):
         # given
         with h5py.File(self.source, "r+") as source:
             source.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.995}
+                {"min_mean_absolute_difference": 0.05}
             )
             chunk = source["VALIDATION/num_layers=None/chunk_idx=0"]
             transposed = chunk["RTA"][:].transpose(0, 2, 1)
@@ -206,7 +206,7 @@ class TestUpstreamOverlap(unittest.TestCase):
         with h5py.File(self.source, "r+") as f:
             f.attrs["dataset_id"] = "source"
             f.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.9999}
+                {"min_mean_absolute_difference": 0.01}
             )
         with h5py.File(self.target, "r+") as f:
             f["TEST/num_layers=None/chunk_idx=0/RTA"][1] = [1.0, 0.0, 0.0]
@@ -228,7 +228,7 @@ class TestUpstreamOverlap(unittest.TestCase):
         )
         with h5py.File(self.target, "r+") as f:
             f.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 1.0}
+                {"min_mean_absolute_difference": 0.0}
             )
         self.assertEqual(
             audit_upstream_overlap(self.target, refs)[0]["status"], "clear"
@@ -276,7 +276,7 @@ class TestUpstreamOverlap(unittest.TestCase):
             h5py.File(self.source, "r+") as source,
         ):
             source.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.9999}
+                {"min_mean_absolute_difference": 0.01}
             )
             test_layers = target["TEST/num_layers=None"]
             target.copy(test_layers["chunk_idx=0"], test_layers, "chunk_idx=1")
@@ -311,7 +311,7 @@ class TestUpstreamOverlap(unittest.TestCase):
                 "dataset_path": self.source,
                 "dataset_id": source_id,
                 "status": "overlap_found",
-                "closest_neighbor_threshold": 0.9999,
+                "min_mean_absolute_difference": 0.01,
                 "matching_test_rows": 3,
                 "audited_test_rows": 4,
                 "reference_rows": 4,

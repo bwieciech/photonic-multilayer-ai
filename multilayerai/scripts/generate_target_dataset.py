@@ -1,10 +1,8 @@
 import argparse
-from contextlib import closing, nullcontext
 import json
 import os
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import faiss
 import h5py
 import numpy as np
 from numpy.typing import NDArray
@@ -114,8 +112,10 @@ class TargetsChunkWriter:
         dataset_type: DatasetType,
         max_chunk_size: int,
         similarity_filter: Optional[SpectrumSimilarityFilter] = None,
+        max_consecutive_rejected_batches: Optional[int] = None,
     ):
         self.similarity_filter = similarity_filter
+        self.max_consecutive_rejected_batches = max_consecutive_rejected_batches
         self.file = file
         self.dataset_type = dataset_type
         self.max_chunk_size = int(max_chunk_size)
@@ -186,10 +186,10 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     f6_family = F6NarrowPeakFamily(parameter_bounds=config.family_parameter_bounds.f6)
     f7_family = build_f7_family(config)
     similarity_filter = None
-    if config.closest_neighbor_threshold is not None:
+    if config.min_mean_absolute_difference is not None:
         similarity_filter = SpectrumSimilarityFilter(
-            faiss.IndexFlatIP(len(dataset_metadata.wavelengths_um) * 3),
-            config.closest_neighbor_threshold,
+            len(dataset_metadata.wavelengths_um) * 3,
+            config.min_mean_absolute_difference,
         )
 
     output_dir = os.path.dirname(config.output_dataset_path)
@@ -202,7 +202,6 @@ def generate_target_dataset(config: TargetDatasetGenerationConfig) -> str:
     )
 
     with (
-        closing(similarity_filter) if similarity_filter is not None else nullcontext(),
         atomic_output_path(config.output_dataset_path) as temporary_path,
         h5py.File(temporary_path, "w") as writer,
     ):
@@ -313,6 +312,7 @@ def generate_split_rows(
         dataset_type=dataset_type,
         max_chunk_size=config.max_chunk_size,
         similarity_filter=similarity_filter,
+        max_consecutive_rejected_batches=config.max_consecutive_rejected_batches,
     )
     add_f0_rows_for_split(
         config=config,
@@ -484,7 +484,11 @@ def generate_f0_rows(
 ) -> None:
     batch_size = resolve_f0_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
     quota = TargetProposalQuota(
-        num_rows, dataset_type, FamilyId.F0, chunk_writer.similarity_filter
+        num_rows,
+        dataset_type,
+        FamilyId.F0,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
     )
     for candidates in quota.batches(batch_size):
         sampled_params_batch: List[TargetParams] = []
@@ -545,7 +549,11 @@ def generate_smooth_family_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     quota = TargetProposalQuota(
-        num_rows, dataset_type, family_id, chunk_writer.similarity_filter
+        num_rows,
+        dataset_type,
+        family_id,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
     )
     for candidate in quota.batches(1):
         unpaired_index = candidate.start
@@ -588,7 +596,11 @@ def generate_f7_rows(
 ) -> None:
     batch_size = resolve_f7_batch_size(max_chunk_size=chunk_writer.max_chunk_size)
     quota = TargetProposalQuota(
-        num_rows, dataset_type, FamilyId.F7, chunk_writer.similarity_filter
+        num_rows,
+        dataset_type,
+        FamilyId.F7,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
     )
     for candidates in quota.batches(batch_size):
         sampled_params_batch = [
@@ -685,7 +697,11 @@ def add_unpaired_smooth_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     quota = TargetProposalQuota(
-        num_rows, dataset_type, family_id, chunk_writer.similarity_filter
+        num_rows,
+        dataset_type,
+        family_id,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
     )
     for candidate in quota.batches(1):
         unpaired_index = candidate.start
@@ -732,7 +748,11 @@ def add_paired_rows(
     chunk_writer: TargetsChunkWriter,
 ) -> None:
     quota = TargetProposalQuota(
-        num_pairs, dataset_type, family_id, chunk_writer.similarity_filter
+        num_pairs,
+        dataset_type,
+        family_id,
+        chunk_writer.similarity_filter,
+        chunk_writer.max_consecutive_rejected_batches,
     )
     for _ in quota.batches(1):
         pair_id = pair_id_generator.next(dataset_type=dataset_type, family_id=family_id)
@@ -984,10 +1004,10 @@ def build_generator_config_payload(
             split.name: counts.total_rows
             for split, counts in family_counts.by_split().items()
         },
-        "closest_neighbor_threshold": (
+        "min_mean_absolute_difference": (
             None
-            if config.closest_neighbor_threshold is None
-            else float(config.closest_neighbor_threshold)
+            if config.min_mean_absolute_difference is None
+            else float(config.min_mean_absolute_difference)
         ),
         "per_family_allocations": family_counts.to_dict(),
         "parameter_bounds": build_parameter_bounds_payload(

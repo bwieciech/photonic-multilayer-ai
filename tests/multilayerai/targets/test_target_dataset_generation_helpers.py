@@ -36,6 +36,7 @@ from tests.multilayerai.testutils.refractive_index_fixtures import (
 class RecordingChunkWriter:
     def __init__(self, max_chunk_size: int = 8):
         self.similarity_filter = None
+        self.max_consecutive_rejected_batches = 100
         self.max_chunk_size = max_chunk_size
         self.rows: List[Tuple[NDArray[np.float32], Mapping[str, Any]]] = []
 
@@ -483,9 +484,7 @@ class TestSyntheticRowGenerationHelpers(unittest.TestCase):
             np.tile(basis, (2, 1)) for basis in np.eye(3, dtype=np.float32)
         ]
         writer = RecordingChunkWriter()
-        writer.similarity_filter = module.SpectrumSimilarityFilter(
-            module.faiss.IndexFlatIP(6), 0.99
-        )
+        writer.similarity_filter = module.SpectrumSimilarityFilter(6, 0.05)
         writer.similarity_filter.accept(blocked[None, :, :])
         family = build_boxy_target_family_library()["F1"]
 
@@ -518,9 +517,7 @@ class TestSyntheticRowGenerationHelpers(unittest.TestCase):
         wavelengths = np.linspace(3, 14, 111, dtype=np.float32)
         split = DatasetType.TEST
         writer = RecordingChunkWriter(max_chunk_size=2)
-        writer.similarity_filter = module.SpectrumSimilarityFilter(
-            module.faiss.IndexFlatIP(333), -1
-        )
+        writer.similarity_filter = module.SpectrumSimilarityFilter(333, 1)
         writer.similarity_filter.accept(np.full((1, 111, 3), 1 / 3, dtype=np.float32))
         family = build_boxy_target_family_library()["F1"]
         generators = [

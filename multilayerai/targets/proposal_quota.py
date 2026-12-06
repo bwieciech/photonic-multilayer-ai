@@ -15,11 +15,13 @@ class TargetProposalQuota:
         split: DatasetType,
         family: FamilyId,
         similarity_filter: SpectrumSimilarityFilter | None,
+        max_consecutive_rejected_batches: int | None,
     ):
         self.requested = requested
         self.split = split
         self.family = family
         self.similarity_filter = similarity_filter
+        self.max_consecutive_rejected_batches = max_consecutive_rejected_batches
         self.accepted = 0
 
     def batches(self, batch_size: int) -> Iterator[range]:
@@ -31,7 +33,10 @@ class TargetProposalQuota:
             yield range(attempted, attempted + count)
             attempted += count
             empty_batches = empty_batches + 1 if self.accepted == previous else 0
-            if empty_batches >= 100:
+            if (
+                self.max_consecutive_rejected_batches is not None
+                and empty_batches >= self.max_consecutive_rejected_batches
+            ):
                 raise RuntimeError(
                     f"No distinct {self.family.name} proposals in {empty_batches} consecutive "
                     f"batches for {self.split.name}: requested {self.requested}, "

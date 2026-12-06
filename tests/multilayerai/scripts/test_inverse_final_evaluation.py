@@ -507,13 +507,13 @@ class TestInverseFinalEvaluation(unittest.TestCase):
         with h5py.File(clear, "r+") as file:
             file.attrs["dataset_id"] = "clear-parent"
             file.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 1.0}
+                {"min_mean_absolute_difference": 0.0}
             )
         expected_clear = {
             "dataset_path": str(clear),
             "dataset_id": "clear-parent",
             "status": "clear",
-            "closest_neighbor_threshold": 1.0,
+            "min_mean_absolute_difference": 0.0,
             "matching_test_rows": 0,
             "audited_test_rows": 100,
             "reference_rows": 1100,
@@ -532,7 +532,7 @@ class TestInverseFinalEvaluation(unittest.TestCase):
         with h5py.File(upstream, "r+") as file:
             file.attrs["dataset_id"] = "parent"
             file.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.995}
+                {"min_mean_absolute_difference": 0.05}
             )
 
         # when
@@ -564,7 +564,7 @@ class TestInverseFinalEvaluation(unittest.TestCase):
                     "dataset_path": str(upstream),
                     "dataset_id": "parent",
                     "status": "overlap_found",
-                    "closest_neighbor_threshold": 0.995,
+                    "min_mean_absolute_difference": 0.05,
                     "matching_test_rows": 100,
                     "audited_test_rows": 100,
                     "reference_rows": 1100,

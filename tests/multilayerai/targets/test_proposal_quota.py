@@ -1,6 +1,5 @@
 import unittest
 
-import faiss
 import numpy as np
 
 from multilayerai.dataset.dataset_type import DatasetType
@@ -13,7 +12,7 @@ class TestTargetProposalQuota(unittest.TestCase):
     def test_unfiltered_batch_returns_a_boolean_mask_for_row_selection(self) -> None:
         # given
         rows = np.eye(3, dtype=np.float32)
-        quota = TargetProposalQuota(3, DatasetType.TEST, FamilyId.F0, None)
+        quota = TargetProposalQuota(3, DatasetType.TEST, FamilyId.F0, None, 100)
 
         # when
         first_mask = quota.accept_batch(rows[:2])
@@ -31,9 +30,9 @@ class TestTargetProposalQuota(unittest.TestCase):
     ) -> None:
         # given
         first, second = np.eye(2, dtype=np.float32)
-        similarity_filter = SpectrumSimilarityFilter(faiss.IndexFlatIP(2), 0.99)
+        similarity_filter = SpectrumSimilarityFilter(2, 0.05)
         quota = TargetProposalQuota(
-            1, DatasetType.TEST, FamilyId.F4A, similarity_filter
+            1, DatasetType.TEST, FamilyId.F4A, similarity_filter, 100
         )
         proposals = ((first, first), (first, second))
 
@@ -53,8 +52,10 @@ class TestTargetProposalQuota(unittest.TestCase):
         self,
     ) -> None:
         # given
-        similarity_filter = SpectrumSimilarityFilter(faiss.IndexFlatIP(2), 0.99)
-        quota = TargetProposalQuota(3, DatasetType.TEST, FamilyId.F0, similarity_filter)
+        similarity_filter = SpectrumSimilarityFilter(2, 0.05)
+        quota = TargetProposalQuota(
+            3, DatasetType.TEST, FamilyId.F0, similarity_filter, 4
+        )
         batches = quota.batches(2)
         row = np.array([[0, 1]], dtype=np.float32)
 
@@ -64,9 +65,36 @@ class TestTargetProposalQuota(unittest.TestCase):
             quota.accept_batch(np.repeat(row, 2, axis=0)), [True, False]
         )
         self.assertEqual(list(next(batches)), [2, 3])
-        with self.assertRaisesRegex(
-            RuntimeError, "F0.*TEST: requested 3, accepted 1, attempted 202"
-        ):
-            for _ in range(101):
-                quota.accept_batch(np.repeat(row, 2, axis=0))
-                next(batches)
+        for _ in range(3):
+            quota.accept_batch(np.repeat(row, 2, axis=0))
+            next(batches)
+        quota.accept_batch(np.repeat(row, 2, axis=0))
+        with self.assertRaises(RuntimeError) as error:
+            next(batches)
+        self.assertEqual(
+            str(error.exception),
+            "No distinct F0 proposals in 4 consecutive batches for TEST: "
+            "requested 3, accepted 1, attempted 10.",
+        )
+
+    def test_null_rejection_limit_keeps_proposing_until_a_distinct_row_arrives(
+        self,
+    ) -> None:
+        # given
+        similarity_filter = SpectrumSimilarityFilter(2, 0.05)
+        quota = TargetProposalQuota(
+            2, DatasetType.TEST, FamilyId.F0, similarity_filter, None
+        )
+        repeated, distinct = np.eye(2, dtype=np.float32)
+        rejected_batches = 150
+        proposals = [repeated] * (rejected_batches + 1) + [distinct]
+
+        # when
+        outcomes = [
+            bool(quota.accept_batch(proposals[candidates.start][None, :])[0])
+            for candidates in quota.batches(1)
+        ]
+
+        # then
+        self.assertEqual(outcomes, [True] + [False] * rejected_batches + [True])
+        self.assertEqual(quota.accepted, 2)

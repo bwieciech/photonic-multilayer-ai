@@ -149,7 +149,7 @@ class TestEvaluationIntegration(unittest.TestCase):
         with h5py.File(parent_path, "r+") as file:
             file.attrs["dataset_id"] = "training-data"
             file.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.99}
+                {"min_mean_absolute_difference": 0.05}
             )
         checkpoint_path = os.path.join(self._run_dir, "best_checkpoint.pth")
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -348,7 +348,7 @@ class TestEvaluationIntegration(unittest.TestCase):
         with h5py.File(self._dataset_path, "r+") as file:
             file.attrs["dataset_id"] = "legacy-source"
             file.attrs["generator_config_json"] = json.dumps(
-                {"closest_neighbor_threshold": 0.99}
+                {"min_mean_absolute_difference": 0.05}
             )
 
         # when

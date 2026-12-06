@@ -5,7 +5,6 @@ from typing import Dict
 from unittest.mock import patch
 
 import h5py
-import faiss
 import numpy as np
 
 from multilayerai.dataset.dataset_type import DatasetType
@@ -71,7 +70,7 @@ class TestRetentionSamplerStratification(unittest.TestCase):
             with h5py.File(path, "w") as writer:
                 writer.attrs["wavelengths_um"] = [3.0, 4.0]
                 _write_split(writer, DatasetType.TEST, {2: 515, 10: 515}, 2)
-            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 1.0)
+            similarity = SpectrumSimilarityFilter(6, 0.0)
             # when
             with patch.object(similarity, "accept", wraps=similarity.accept) as batches:
                 result = sample_retention_split(
@@ -96,7 +95,7 @@ class TestRetentionSamplerStratification(unittest.TestCase):
                 file.attrs["wavelengths_um"] = [3.0, 4.0]
                 _write_split(file, DatasetType.TEST, {2: 7}, 2)
                 file["TEST/num_layers=2/chunk_idx=0/RTA"][:] = [1.0, 0.0, 0.0]
-            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.99)
+            similarity = SpectrumSimilarityFilter(6, 0.05)
             accept = similarity.accept
             inspected = 0
 
@@ -123,7 +122,7 @@ class TestRetentionSamplerStratification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "retained.hdf5")
             _create_fixture_dataset(path)
-            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(21), 0.99)
+            similarity = SpectrumSimilarityFilter(21, 0.05)
             # when / then
             with (
                 patch.object(
@@ -152,7 +151,7 @@ class TestRetentionSamplerStratification(unittest.TestCase):
                 file.attrs["wavelengths_um"] = [3.0, 4.0]
                 _write_split(file, DatasetType.TEST, {2: 7}, 2)
                 file["TEST/num_layers=2/chunk_idx=0/RTA"][:] = source_rows
-            similarity = SpectrumSimilarityFilter(faiss.IndexFlatIP(6), 0.99)
+            similarity = SpectrumSimilarityFilter(6, 0.05)
             similarity.accept(patterns[:1])
             accept = similarity.accept
             visited = []
