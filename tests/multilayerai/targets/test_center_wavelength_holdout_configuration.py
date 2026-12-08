@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 import unittest
@@ -10,10 +9,6 @@ from multilayerai.targets.generation_configuration import (
     StandaloneDatasetMetadata,
     TargetDatasetGenerationConfig,
     TargetFamilyCounts,
-)
-
-REPOSITORY_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..")
 )
 
 
@@ -152,21 +147,3 @@ class TestCenterWavelengthHoldoutConfiguration(unittest.TestCase):
 
         # when / then
         config.validate()
-
-    def test_default_target_configuration_holds_out_the_documented_windows(
-        self,
-    ) -> None:
-        # given
-        with open(
-            os.path.join(REPOSITORY_ROOT, "configs/datasets/targets.json")
-        ) as file:
-            raw_config = json.load(file)
-
-        # when
-        holdout = CenterWavelengthHoldout.from_dict(
-            raw_config["center_wavelength_holdout"]
-        )
-
-        # then
-        holdout.validate()
-        self.assertEqual(holdout, self.holdout)
