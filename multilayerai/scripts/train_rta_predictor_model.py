@@ -85,6 +85,9 @@ def train_model(
     selection = PredictorSelection.restore(
         model, early_stopping_state, selected_checkpoint, completed_epoch
     )
+    min_delta = (
+        configuration.early_stopping_min_delta if configuration is not None else 0.0
+    )
     no_improvement_epochs = (
         0 if early_stopping_state is None else early_stopping_state["stale_epochs"]
     )
@@ -184,7 +187,7 @@ def train_model(
         print(f"Validation loss(es): {val_loss}")
         print("=" * len(header))
 
-        if selection.update(model, val_loss, epoch):
+        if selection.update(model, val_loss, epoch, min_delta=min_delta):
             no_improvement_epochs = 0
         else:
             no_improvement_epochs += 1
@@ -202,7 +205,10 @@ def train_model(
             validation_losses,
         )
         if no_improvement_epochs > early_stopping_epochs_threshold:
-            print(f"No validation loss improvement for {no_improvement_epochs} epochs.")
+            threshold = f" greater than {min_delta}" if min_delta else ""
+            print(
+                f"No validation loss improvement{threshold} for {no_improvement_epochs} epochs."
+            )
             break
 
     if completed_epoch and epoch == completed_epoch:
@@ -258,6 +264,7 @@ def save_predictor_progress(
         "dataset_metadata": dataset_metadata,
         "early_stopping": {
             "best_validation_loss": selection.validation_losses.tolist(),
+            "patience_reference_loss": selection.patience_reference_losses.tolist(),
             "stale_epochs": stale_epochs,
         },
         "validation_selection": selection.checkpoint(),

@@ -10,6 +10,130 @@ from multilayerai.training.predictor_selection import PredictorSelection
 
 
 class TestPredictorSelection(unittest.TestCase):
+    def test_exact_delta_selects_better_weights_without_resetting_patience(
+        self,
+    ) -> None:
+        # given
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2)
+        selection = PredictorSelection.restore(model, None, None, 0)
+        self.assertTrue(selection.update(model, 0.5, 1, min_delta=0.125))
+        with torch.no_grad():
+            model.output_head[2].b.fill_(0.25)
+
+        # when
+        reset = selection.update(model, 0.375, 2, min_delta=0.125)
+        with torch.no_grad():
+            model.output_head[2].b.zero_()
+
+        # then
+        self.assertIs(reset, False)
+        checkpoint = selection.checkpoint()
+        self.assertIsInstance(checkpoint["selected_epochs"], int)
+        self.assertEqual(checkpoint["selected_epochs"], 2)
+        self.assertEqual(selection.validation_losses.item(), 0.375)
+        self.assertEqual(selection.patience_reference_losses.item(), 0.5)
+        torch.testing.assert_close(
+            selection.weights["output_head.2.b"], torch.full((6,), 0.25)
+        )
+        self.assertTrue(selection.update(model, 0.374, 3, min_delta=0.125))
+        self.assertFalse(selection.update(model, 0.373, 4, min_delta=0.125))
+
+    def test_parallel_depths_accumulate_gains_independently_and_keep_best_blocks(
+        self,
+    ) -> None:
+        # given
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1], 2)
+        selection = PredictorSelection.restore(model, None, None, 0)
+        self.assertTrue(selection.update(model, np.array([0.6, 0.8]), 1, 0.1))
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(0.25)
+
+        # when
+        deep_reset = selection.update(model, np.array([0.55, 0.65]), 2, 0.1)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.fill_(0.5)
+        shallow_reset = selection.update(model, np.array([0.48, np.nan]), 3, 0.1)
+
+        # then
+        self.assertIs(deep_reset, True)
+        self.assertIs(shallow_reset, True)
+        np.testing.assert_array_equal(selection.patience_reference_losses, [0.48, 0.65])
+        np.testing.assert_array_equal(selection.validation_losses, [0.48, 0.65])
+        np.testing.assert_array_equal(selection.epochs, [3, 2])
+        for name, parameter in model.named_parameters():
+            expected = torch.full_like(parameter, 0.25)
+            if not name.startswith("encoder_blocks."):
+                expected[0] = 0.5
+            torch.testing.assert_close(selection.weights[name], expected)
+
+    def test_saved_and_legacy_integer_losses_accumulate_fractional_gains(self) -> None:
+        # given
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, 1, 2)
+        for reference in ({}, {"patience_reference_loss": 1}):
+            with self.subTest(reference=reference):
+                early = {"best_validation_loss": 1, "stale_epochs": 1, **reference}
+                selection = PredictorSelection.restore(model, early, None, 2)
+
+                # when
+                small = selection.update(model, 0.94, 3, 0.1)
+                cumulative = selection.update(model, 0.89, 4, 0.1)
+
+                # then
+                self.assertIs(small, False)
+                self.assertIs(cumulative, True)
+                self.assertEqual(selection.patience_reference_losses.item(), 0.89)
+
+    def test_legacy_reset_requires_a_completed_epoch_and_one_finite_winner(
+        self,
+    ) -> None:
+        # given
+        for depth, loss, epoch in (
+            (1, 0.2, 0),
+            (1, np.inf, 2),
+            ([0, 1], [0.2, 0.3], 2),
+        ):
+            with self.subTest(depth=depth, epoch=epoch):
+                model = TransformerRTAPredictor(6, 8, 4, 1, 16, depth, 2)
+                early = {"best_validation_loss": loss, "stale_epochs": 0}
+                # when
+                selection = PredictorSelection.restore(model, early, None, epoch)
+                # then
+                self.assertFalse(selection.complete)
+                self.assertIsNone(selection.checkpoint_id)
+                self.assertEqual(selection.weights, {})
+                self.assertEqual(selection.first_epoch, epoch + 1)
+
+    def test_resume_serializes_integral_epoch_numbers_as_integers(self) -> None:
+        # given
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1], 2)
+        original = PredictorSelection.restore(model, None, None, 0)
+        original.update(model, np.array([0.3, 0.4]), 1)
+        saved = dict(original.checkpoint(), selected_epochs=[1.0, 1.0])
+        stopping = {"best_validation_loss": [0.3, 0.4], "stale_epochs": 0}
+
+        # when
+        resumed = PredictorSelection.restore(model, stopping, saved, 1)
+        resumed.update(model, np.array([0.2, 0.5]), 2)
+
+        # then
+        epochs = resumed.checkpoint()["selected_epochs"]
+        self.assertEqual(epochs, [2, 1])
+        for epoch in epochs:
+            self.assertIsInstance(epoch, int)
+
+    def test_resume_rejects_reference_or_best_with_wrong_depth_count(self) -> None:
+        # given
+        model = TransformerRTAPredictor(6, 8, 4, 1, 16, [0, 1], 2)
+        for best, reference in (([0.4, 0.5], [0.6]), ([0.4], [0.6, 0.7])):
+            early = {"best_validation_loss": best, "patience_reference_loss": reference}
+            # when / then
+            with (
+                self.subTest(best=best),
+                self.assertRaisesRegex(ValueError, "loss shape"),
+            ):
+                PredictorSelection.restore(model, early, None, 3)
 
     def test_resumed_legacy_winner_stays_frozen_if_later_training_is_worse(
         self,
@@ -26,6 +150,7 @@ class TestPredictorSelection(unittest.TestCase):
             model.output_head[2].b.fill_(0.75)
         self.assertFalse(selection.update(model, 2.25, 5))
         # then
+        self.assertEqual(selection.checkpoint()["first_epoch"], 1)
         self.assertEqual(selection.epochs.item(), 4)
         self.assertTrue(selection.checkpoint_id)
         torch.testing.assert_close(

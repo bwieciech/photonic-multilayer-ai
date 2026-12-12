@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import unittest
+from collections import defaultdict
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import StringIO
@@ -484,6 +485,121 @@ class TestForwardTrainingResume(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "architecture mismatch for activation"):
             self.run_training("changed", activation="gelu", **resume)
+
+    def test_resume_counts_cumulative_progress_and_selects_subthreshold_best(
+        self,
+    ) -> None:
+        # given
+        settings = dict(
+            early_stopping_epochs_threshold=1, early_stopping_min_delta=0.001
+        )
+        validation = [0.0100, 0.0094, 0.0088, 0.0086, 0.0084, 0.0082]
+        scores = [value for score in validation for value in (score, 0.1)]
+
+        # when
+        with patch.object(train_rta_predictor_model, "validate", side_effect=scores):
+            first = self.run_training("initial", num_epochs=2, **settings)
+            resumed = self.run_training(
+                "resumed", resume_checkpoint_dir=str(first), num_epochs=6, **settings
+            )
+
+        # then
+        initial = torch.load(first / "checkpoint.pth", weights_only=True)
+        self.assertEqual(initial["early_stopping"]["stale_epochs"], 1)
+        self.assertEqual(initial["early_stopping"]["patience_reference_loss"], 0.0100)
+        final = torch.load(resumed / "checkpoint.pth", weights_only=True)
+        self.assertEqual(final["epoch"], 5)
+        self.assertEqual(final["configuration"]["early_stopping_min_delta"], 0.001)
+        self.assertEqual(final["early_stopping"]["stale_epochs"], 2)
+        self.assertEqual(final["early_stopping"]["patience_reference_loss"], 0.0088)
+        self.assertEqual(final["early_stopping"]["best_validation_loss"], 0.0084)
+        best = torch.load(resumed / "best_checkpoint.pth", weights_only=True)
+        self.assertEqual(best["selected_epochs"], 5)
+        self.assertEqual(best["validation_mse"], 0.0084)
+        report = json.loads((resumed / "test_metrics.json").read_text())
+        self.assertEqual(report["selected_epochs"], 5)
+        self.assertEqual(report["validation_mse"], 0.0084)
+
+    def test_training_without_configuration_resets_patience_on_any_decrease(
+        self,
+    ) -> None:
+        # given
+        with (
+            RTADataset(
+                str(self.dataset), cache_data=False, dataset_type=DatasetType.TRAIN
+            ) as training,
+            RTADataset(
+                str(self.dataset), cache_data=False, dataset_type=DatasetType.VALIDATION
+            ) as validation,
+        ):
+            model = train_rta_predictor_model.TransformerRTAPredictor(
+                training.num_tokens, 8, training.padding_idx, 2, 8, 1, 2, max_seq_len=33
+            )
+            # when
+            with (
+                patch.object(
+                    train_rta_predictor_model,
+                    "validate",
+                    side_effect=[0.1, 0.2, 0.09999, 0.2],
+                ),
+                redirect_stdout(StringIO()),
+                redirect_stderr(StringIO()),
+            ):
+                train_rta_predictor_model.train_model(
+                    model,
+                    training,
+                    validation,
+                    str(self.directory),
+                    num_epochs=2,
+                    batch_size=1,
+                    validation_batch_size=1,
+                    optimizer=torch.optim.Adam(model.parameters()),
+                    completed_epoch=0,
+                    early_stopping_epochs_threshold=0,
+                    training_losses=defaultdict(list),
+                    validation_losses=defaultdict(list),
+                    device="cpu",
+                )
+
+        # then
+        final = torch.load(self.directory / "checkpoint.pth", weights_only=True)
+        best = torch.load(self.directory / "best_checkpoint.pth", weights_only=True)
+        self.assertNotIn("configuration", final)
+        self.assertNotIn("configuration", best)
+        self.assertEqual(final["early_stopping"]["stale_epochs"], 0)
+        self.assertEqual(final["early_stopping"]["patience_reference_loss"], 0.09999)
+        self.assertEqual(best["selected_epochs"], 2)
+
+    def test_excessive_training_loss_saves_diagnostics_before_validation(self) -> None:
+        # given
+        loss = torch.tensor(101.0)
+
+        # when
+        with (
+            patch.object(train_rta_predictor_model, "mse_loss", return_value=loss),
+            self.assertRaisesRegex(RuntimeError, "Encountered loss > 100"),
+        ):
+            self.run_training("excessive", early_stopping_min_delta=0.001)
+
+        # then
+        directory = next(self.directory.glob("excessive/*/debug/*"))
+        metadata = json.loads((directory / "metadata.json").read_text())
+        self.assertEqual(
+            metadata,
+            {
+                "epoch": 1,
+                "batch_index": 0,
+                "loss_max": 101.0,
+                "loss_mean": 101.0,
+                "device": "cpu",
+            },
+        )
+        batch = torch.load(directory / "batch.pt", weights_only=True)
+        torch.testing.assert_close(batch["loss"], loss)
+        self.assertEqual(batch["num_layers"].item(), 29)
+        self.assertTrue((directory / "model_state_dict.pt").is_file())
+        self.assertTrue((directory / "optimizer_state_dict.pt").is_file())
+        self.assertFalse(list(self.directory.rglob("*.pth")))
 
     def test_early_stopping_survives_resume_for_single_and_multi_depth_models(self):
         for index, depth in enumerate((1, [0, 1])):

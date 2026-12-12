@@ -14,6 +14,7 @@ from multilayerai.model.transformer.transformer_rta_predictor import (
 @dataclass
 class PredictorSelection:
     validation_losses: NDArray[np.float64]
+    patience_reference_losses: NDArray[np.float64]
     epochs: NDArray[np.int64]
     weights: dict[str, Tensor]
     first_epoch: int
@@ -29,15 +30,24 @@ class PredictorSelection:
     ) -> "PredictorSelection":
         shape = () if model.n_instances is None else (model.n_instances,)
         losses = np.full(shape, np.inf)
+        reference = losses.copy()
         if early_stopping is not None:
             losses = np.asarray(early_stopping["best_validation_loss"], dtype=float)
-            if losses.shape != shape:
+            reference = np.array(
+                early_stopping.get("patience_reference_loss", losses), dtype=float
+            )
+            if losses.shape != shape or reference.shape != shape:
                 raise ValueError(
-                    "Best validation loss shape differs from the model instances."
+                    "Validation loss shape differs from the model instances."
                 )
         if selected is None:
             result = cls(
-                losses, np.zeros(shape, dtype=np.int64), {}, completed_epoch + 1, None
+                losses,
+                reference,
+                np.zeros(shape, dtype=np.int64),
+                {},
+                completed_epoch + 1,
+                None,
             )
             # With one model, a reset patience counter proves these latest
             # weights won validation. Parallel runs reset it if any depth wins.
@@ -67,7 +77,12 @@ class PredictorSelection:
             name: tensor.cpu() for name, tensor in selected["model_state_dict"].items()
         }
         return cls(
-            losses, epochs, weights, selected["first_epoch"], selected["checkpoint_id"]
+            losses,
+            reference,
+            epochs,
+            weights,
+            selected["first_epoch"],
+            selected["checkpoint_id"],
         )
 
     def update(
@@ -75,11 +90,15 @@ class PredictorSelection:
         model: TransformerRTAPredictor,
         losses: float | NDArray[np.floating],
         epoch: int,
+        min_delta: float = 0.0,
     ) -> bool:
         candidate = np.asarray(losses)
         improved = np.isfinite(candidate) & (candidate < self.validation_losses)
         if not improved.any():
             return False
+        # Small gains still select weights and accumulate toward a patience reset.
+        reset = improved & (candidate < self.patience_reference_losses - min_delta)
+        np.copyto(self.patience_reference_losses, candidate, where=reset)
         np.copyto(self.validation_losses, candidate, where=improved)
         np.copyto(self.epochs, epoch, where=improved)
         self.checkpoint_id = uuid4().hex
@@ -101,7 +120,7 @@ class PredictorSelection:
                     self.weights[name][selected_rows] = parameter.detach()[
                         selected_rows
                     ].cpu()
-        return True
+        return bool(reset.any())
 
     def checkpoint(self) -> dict[str, Any]:
         return {

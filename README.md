@@ -136,6 +136,11 @@ state and `best_checkpoint.pth` contains the selected weights. At the epoch limi
 the trainer evaluates the full nonempty TEST split and writes `test_metrics.json` when validation has selected
 available weights with a finite score. The inverse trainer's `max_eval_batches` cap applies to routine validation.
 
+In the forward training JSON, set `"early_stopping_min_delta": 0.001` to reset patience when any depth's
+validation MSE drops by more than 0.001 from its own last reset value. Smaller gains accumulate and still
+update the best weights. The default of `0.0` counts any decrease. Training stops when consecutive epochs
+without a reset exceed `early_stopping_epochs_threshold` (default 3, so training stops on the fourth).
+
 For hyperparameter sweeps or intermediate training stages, set `evaluate_test_on_finish` to `false`. Select the run
 using VALIDATION. To run the trainer's final TEST protocol later, resume the selected run with
 `evaluate_test_on_finish` set to `true` and the same epoch limit. To evaluate an inverse model with the common L1
