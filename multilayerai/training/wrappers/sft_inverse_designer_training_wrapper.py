@@ -325,6 +325,10 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         self._validate_teacher_forcing_targets(
             target_materials, action_mask, model.thin_film_mask, model.substrate_mask
         )
+        with torch.no_grad():
+            self._fill_dual_role_thicknesses(
+                model, rta_targets, current_materials, current_thicknesses, action_mask
+            )
         step_output = model.forward(
             rta_targets=rta_targets,
             current_materials=current_materials,
@@ -467,6 +471,50 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             target_thicknesses,
         )
         return current_thicknesses, target_thicknesses
+
+    def _fill_dual_role_thicknesses(
+        self,
+        model: AbstractInverseDesigner,
+        rta_targets: torch.Tensor,
+        current_materials: torch.Tensor,
+        current_thicknesses: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> None:
+        if model.thin_film_mask is None:
+            non_film_tokens = current_materials.new_tensor(
+                [
+                    self._air_material_idx,
+                    self._padding_idx,
+                    self._start_of_structure_idx,
+                    self._end_of_structure_idx,
+                ]
+            )
+            dual_role_positions = ~torch.isin(current_materials, non_film_tokens)
+        else:
+            dual_role_positions = model.thin_film_mask[current_materials]
+        if model.substrate_mask is not None:
+            dual_role_positions &= model.substrate_mask[current_materials]
+
+        thickness_range_um = self._t_max_um - self._t_min_um
+        # A later prediction must see the thickness fed back for each earlier layer.
+        for position in dual_role_positions.any(dim=0).nonzero().flatten().tolist():
+            rows = dual_role_positions[:, position].nonzero().flatten()
+            prefix_output = model.forward(
+                rta_targets=rta_targets[rows],
+                current_materials=current_materials[rows, :position],
+                current_thicknesses=current_thicknesses[rows, :position],
+                action_mask=action_mask[rows, :position],
+            )
+            material = current_materials[rows, position, None]
+            normalized_mean = (
+                prefix_output.thickness_mu[:, -1].gather(1, material).squeeze(1)
+            )
+            predicted_thickness_um = (
+                self._t_min_um + normalized_mean * thickness_range_um
+            )
+            current_thicknesses[rows, position] = predicted_thickness_um.to(
+                current_thicknesses.dtype
+            )
 
     def _build_thickness_mask(self, target_materials: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len = target_materials.shape
