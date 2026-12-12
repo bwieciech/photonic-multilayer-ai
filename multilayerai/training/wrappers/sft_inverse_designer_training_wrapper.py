@@ -495,7 +495,12 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
         if model.substrate_mask is not None:
             dual_role_positions &= model.substrate_mask[current_materials]
 
-        thickness_range_um = self._t_max_um - self._t_min_um
+        # Match the decoder's float32 bounds before subtraction. A one-ULP
+        # difference can grow as predictions feed into consecutive layers.
+        minimum_um, maximum_um = current_thicknesses.new_tensor(
+            [self._t_min_um, self._t_max_um], dtype=torch.float32
+        )
+        thickness_range_um = maximum_um - minimum_um
         # A later prediction must see the thickness fed back for each earlier layer.
         for position in dual_role_positions.any(dim=0).nonzero().flatten().tolist():
             rows = dual_role_positions[:, position].nonzero().flatten()
@@ -509,9 +514,7 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             normalized_mean = (
                 prefix_output.thickness_mu[:, -1].gather(1, material).squeeze(1)
             )
-            predicted_thickness_um = (
-                self._t_min_um + normalized_mean * thickness_range_um
-            )
+            predicted_thickness_um = minimum_um + normalized_mean * thickness_range_um
             current_thicknesses[rows, position] = predicted_thickness_um.to(
                 current_thicknesses.dtype
             )

@@ -18,7 +18,7 @@ from tests.multilayerai.training.test_sft_inverse_designer_training_wrapper impo
 FILM, SHARED_A, SHARED_B, SUBSTRATE, AIR, PADDING, START, END = range(8)
 
 
-def build_transformer() -> TransformerInverseDesigner:
+def build_transformer(t_max_um: float = 0.50) -> TransformerInverseDesigner:
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(29)
         return TransformerInverseDesigner(
@@ -35,7 +35,7 @@ def build_transformer() -> TransformerInverseDesigner:
             rta_mean=torch.zeros(3),
             rta_std=torch.ones(3),
             t_min_um=0.01,
-            t_max_um=0.50,
+            t_max_um=t_max_um,
             thin_film_indices=[FILM, SHARED_A, SHARED_B],
             substrate_indices=[SHARED_A, SHARED_B, SUBSTRATE],
         )
@@ -69,13 +69,19 @@ class TestSFTTeacherForcing(unittest.TestCase):
         self.model.substrate_mask = torch.tensor(
             [False, True, True, True, False, False, False, False]
         )
-        self.wrapper = SFTInverseDesignerTrainingWrapper(
-            optimizer=torch.optim.SGD(self.model.parameters(), lr=0.01),
+        self.wrapper = self.build_wrapper(self.model, t_max_um=0.50)
+
+    @staticmethod
+    def build_wrapper(
+        model: torch.nn.Module, t_max_um: float
+    ) -> SFTInverseDesignerTrainingWrapper:
+        return SFTInverseDesignerTrainingWrapper(
+            optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
             indices_to_alias={},
             refractive_indices_by_alias={},
             wavelengths_um=[1.0],
             t_min_um=0.01,
-            t_max_um=0.5,
+            t_max_um=t_max_um,
             padding_idx=PADDING,
             start_of_structure_idx=START,
             end_of_structure_idx=END,
@@ -128,6 +134,60 @@ class TestSFTTeacherForcing(unittest.TestCase):
         logits = model(**inputs).material_logits
         torch.testing.assert_close(logits[0, 4], logits[1, 4])
         self.assertTrue(logits[0, 4, END].isfinite())
+
+    def test_custom_bounds_match_greedy_feedback_and_stop_score_exactly(self) -> None:
+        # given
+        model = build_transformer(t_max_um=0.30)
+        wrapper = self.build_wrapper(model, t_max_um=0.30)
+        materials = torch.tensor(
+            [[START, AIR, SHARED_A, SHARED_B, SHARED_A, SHARED_B, SHARED_A, END]]
+        )
+        thicknesses = torch.tensor([[0, 0, 0.12, 0.17, 0.09, 0.21, 0, 0]])
+        actions = materials[:, 1:]
+        with patch.object(
+            model, "_sample_material_indices", side_effect=actions.unbind(1)
+        ):
+            decoded = model.decode(
+                self.targets[:1], greedy=True, max_steps=actions.size(1), min_eos_step=4
+            )
+
+        # when
+        with patch.object(model, "forward", wraps=model.forward) as forward:
+            wrapper._compute_sft_loss(model, self.targets[:1], materials, thicknesses)
+        inputs = forward.call_args.kwargs
+        stop_score = model(**inputs).material_logits[:, -1].log_softmax(-1)[:, END]
+
+        # then
+        torch.testing.assert_close(
+            inputs["current_thicknesses"][:, 2:],
+            decoded.thicknesses_state[:, 0, 1:-1],
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            stop_score, decoded.log_prob_mat[:, 0, -1], rtol=0, atol=0
+        )
+
+    def test_feedback_uses_float32_bounds_even_for_float64_measurements(self) -> None:
+        # given
+        wrapper = self.build_wrapper(self.model, t_max_um=0.30)
+        materials = self.materials[:1, :6]
+        thicknesses = self.thicknesses[:1, :6].double()
+        # The dummy head predicts a normalized mean of 0.5 for both shared layers.
+        minimum_um, maximum_um = torch.tensor([0.01, 0.30], dtype=torch.float32)
+        expected_um = minimum_um + 0.5 * (maximum_um - minimum_um)
+
+        # when
+        with patch.object(self.model, "forward", wraps=self.model.forward) as forward:
+            wrapper._compute_sft_loss(
+                self.model, self.targets[:1], materials, thicknesses
+            )
+        feedback = forward.call_args.kwargs["current_thicknesses"]
+
+        # then
+        torch.testing.assert_close(
+            feedback[:, 3:5], expected_um.double().expand(1, 2), rtol=0, atol=0
+        )
 
     def test_independently_optional_role_masks_use_the_predictions_only_for_shared_materials(
         self,
