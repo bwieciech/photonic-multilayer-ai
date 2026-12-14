@@ -12,7 +12,6 @@ def write_minimal_target_dataset(
     num_wavelengths: int = 6,
     train_chunk_rows: Optional[List[int]] = None,
     validation_chunk_rows: Optional[List[int]] = None,
-    train_family_ids: Optional[List[int]] = None,
     materials: Optional[List[str]] = None,
     seed: int = 0,
 ) -> Dict[str, np.ndarray]:
@@ -42,7 +41,6 @@ def write_minimal_target_dataset(
             split_group = file.create_group(split_name)
             layers_group = split_group.create_group("num_layers=None")
             split_rta_parts = []
-            row_cursor = 0
             for chunk_index, num_rows in enumerate(chunk_rows):
                 chunk_group = layers_group.create_group(f"chunk_idx={chunk_index}")
                 rta = rng.random((num_rows, num_wavelengths, 3)).astype(np.float32)
@@ -53,20 +51,13 @@ def write_minimal_target_dataset(
                     data=np.zeros(num_rows, dtype=np.int8),
                 )
                 metadata_group = chunk_group.create_group("metadata")
-                if split_name == "TRAIN" and train_family_ids is not None:
-                    family_column = np.asarray(
-                        train_family_ids[row_cursor : row_cursor + num_rows],
-                        dtype=np.int16,
-                    )
-                else:
-                    family_column = np.full(num_rows, chunk_index, dtype=np.int16)
+                family_column = np.full(num_rows, chunk_index, dtype=np.int16)
                 metadata_group.create_dataset("family_id", data=family_column)
                 metadata_group.create_dataset(
                     "pair_id", data=np.arange(num_rows, dtype=np.int64)
                 )
                 chunk_group.attrs["num_rows"] = num_rows
                 split_rta_parts.append(rta)
-                row_cursor += num_rows
             split_group.attrs["num_rows"] = int(sum(chunk_rows))
             total_rows += int(sum(chunk_rows))
             written_rta[split_name] = np.concatenate(split_rta_parts)

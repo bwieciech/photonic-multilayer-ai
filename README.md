@@ -223,8 +223,6 @@ least `guard_um` apart. Each window removes its width plus twice the guard from 
 fails at startup when a family cannot reach the region of a split that requests its rows. Retention rows are not
 affected. Set the key to `null` to sample every split from the full parameter ranges.
 
-Target subsampling retains the entire available TEST split by default. Use `--test-rows` to select a different count.
-
 When an inverse checkpoint was initialized from another dataset, its final TEST report includes an overlap audit
 against upstream TRAIN and VALIDATION rows. The audit uses the TEST dataset's threshold, falling back to the upstream
 dataset's threshold. Inspect `upstream_overlap` for matching TEST rows, unavailable source files, changed dataset IDs,
@@ -273,12 +271,6 @@ defines the available settings, defaults, and constraints.
 |---------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
 | Train the forward spectrum predictor  | `multilayer-train-predictor --config-path configs/runs/forward.json`                                                                            |
 | Fine-tune a checkpoint for one target | `multilayer-finetune --run-dir "$RUN_DIR" --dataset-path data/targets/dataset.hdf5 --target-index 0 --method grpo --output-dir runs/specialist` |
-| Subsample a target dataset            | `python -m multilayerai.scripts.subsample_target_dataset --help`                                                                                |
-| Evaluate a collection of checkpoints  | `python -m multilayerai.scripts.evaluate_experiment_checkpoints --help`                                                                         |
-| Inspect training progress             | `python -m multilayerai.scripts.monitor_training_runs --help`                                                                                   |
-
-Batch checkpoint evaluation writes one JSON result per experiment. Use `--skip-existing` to evaluate only experiments
-without a result file in the output directory.
 
 For single-target fine-tuning, `--target-split` and `--target-index` select the spectrum from the dataset.
 The forward predictor ignores padding when pooling layer representations.
