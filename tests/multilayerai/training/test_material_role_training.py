@@ -314,6 +314,146 @@ class TestMaterialRoleTraining(unittest.TestCase):
         self.assertGreater(gradient[0].item(), 0)
         self.assertLess(gradient[1].item(), 0)
 
+    def test_policy_hooks_affect_both_rollouts_and_likelihoods(self) -> None:
+        # given
+        model = TransformerInverseDesigner(
+            num_tokens=7,
+            embedding_size=8,
+            padding_token_idx=4,
+            start_of_structure_token_idx=5,
+            end_of_structure_idx=6,
+            air_material_idx=3,
+            decoder_num_heads=2,
+            decoder_ff_hidden_dim=8,
+            num_decoder_blocks=1,
+            num_wavelengths=1,
+            rta_mean=torch.zeros(3),
+            rta_std=torch.ones(3),
+            t_min_um=0.1,
+            t_max_um=1.1,
+            max_seq_len=5,
+            thin_film_indices=[0, 2],
+            substrate_indices=[1],
+        )
+        with torch.no_grad():
+            model.material_output_head[-1].W.zero_()
+            model.material_output_head[-1].b[1] = 100.0
+
+        def prefer_film(module, inputs, result):
+            result.material_logits[..., 0] += 10.0
+
+        # when
+        with model.register_forward_hook(prefer_film):
+            rollout = model.decode(self.targets, True, 5)
+            actions = rollout.materials[:, 0]
+            state = rollout.thicknesses_state[:, 0]
+            for method in ("ppo", "grpo"):
+                wrapper = self.build_wrapper(method)
+                replay = wrapper._compute_policy_statistics(
+                    model, self.targets, actions, state, actions != 4
+                )
+                # then
+                torch.testing.assert_close(actions, torch.tensor([[3, 0, 1, 6, 4]]))
+                torch.testing.assert_close(
+                    replay.log_prob_joint,
+                    (rollout.log_prob_mat + rollout.log_prob_thick_state)[:, 0],
+                )
+
+    def test_group_replay_passes_spectrum_prefix_and_mask_to_both_policies(
+        self,
+    ) -> None:
+        # given
+        grpo = self.build_wrapper("grpo")
+        dpo = self.build_wrapper("dpo")
+        history = torch.tensor([[0.6, 0.13, 0.21, 0.0, 0.0]])
+        expected_mask = torch.tensor(
+            [
+                [
+                    [0, 0, 0, 1, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0],
+                    [1, 1, 0, 0, 0, 0, 0],
+                    [0, 0, 0, 0, 0, 0, 1],
+                    [1, 1, 0, 0, 0, 0, 0],
+                ]
+            ],
+            dtype=torch.float32,
+        )
+        calls = []
+
+        def record(module, args, kwargs):
+            calls.append(module)
+            torch.testing.assert_close(kwargs["rta_targets"], self.targets)
+            torch.testing.assert_close(
+                kwargs["current_materials"], torch.tensor([[5, 3, 0, 1, 6]])
+            )
+            torch.testing.assert_close(
+                kwargs["current_thicknesses"],
+                torch.tensor([[0.6, 0.6, 0.13, 0.21, 0.0]]),
+            )
+            torch.testing.assert_close(kwargs["action_mask"], expected_mask)
+
+        # when
+        with (
+            self.model.register_forward_pre_hook(record, with_kwargs=True),
+            self.reference.register_forward_pre_hook(record, with_kwargs=True),
+        ):
+            grpo._compute_policy_statistics_and_reference_kl(
+                self.model, self.targets, self.actions, history, self.active
+            )
+            for policy in (self.model, self.reference):
+                dpo._compute_average_log_likelihood(
+                    policy, self.targets, self.actions, history
+                )
+
+        # then
+        self.assertEqual(
+            calls, [self.model, self.reference, self.model, self.reference]
+        )
+
+    def test_reference_hooks_are_respected_in_group_updates_preferences_and_diagnostics(
+        self,
+    ) -> None:
+        # given
+        model = self.model
+        reference = self.reference
+        grpo = self.build_wrapper("grpo")
+        dpo = self.build_wrapper("dpo")
+
+        def align_logits(module, inputs, result):
+            result.material_logits = result.material_logits.clone()
+            result.material_logits[..., 1] = math.log(2)
+
+        decoded = InverseDesignerDecodeOutput(
+            materials=self.actions[:, None],
+            thicknesses=self.thicknesses[:, None],
+            thicknesses_state=self.thicknesses[:, None],
+            log_prob_mat=self.active[:, None].float(),
+            log_prob_thick=self.active[:, None].float(),
+            log_prob_thick_state=self.active[:, None].float(),
+            entropy=self.active[:, None].float(),
+            entropy_state=self.active[:, None].float(),
+            is_valid=self.active[:, None],
+            batch_size=[1, 1, 5],
+        )
+        # when
+        with (
+            model.register_forward_hook(align_logits),
+            reference.register_forward_hook(align_logits),
+        ):
+            _, _, kl = grpo._compute_policy_statistics_and_reference_kl(
+                model, self.targets, self.actions, self.thicknesses, self.active
+            )
+            likelihood = dpo._compute_average_log_likelihood(
+                reference, self.targets, self.actions, self.thicknesses
+            )
+            diagnostic = compute_policy_diagnostics(
+                model, reference, decoded, self.targets[0], self.dataset, 0.1, 1.1
+            )
+        # then
+        torch.testing.assert_close(kl, torch.zeros_like(kl))
+        self.assertAlmostEqual(likelihood.item(), math.log(2 / 3) / 4, places=6)
+        self.assertAlmostEqual(diagnostic.reference_kl, 0.0, places=6)
+
     def test_later_minimum_eos_step_matches_rollout_and_replay(self) -> None:
         # given
         model = TransformerInverseDesigner(

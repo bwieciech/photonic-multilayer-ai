@@ -7,6 +7,39 @@ from multilayerai.configuration.transformer_inverse_designer_training_configurat
 
 
 class TestTransformerInverseDesignerTrainingConfiguration(unittest.TestCase):
+    def test_kv_cache_defaults_to_true_and_is_validated_when_loading_settings(
+        self,
+    ) -> None:
+        # given
+        config = TransformerInverseDesignerTrainingConfiguration
+        settings = dict(
+            dataset_path=None, refractive_indices_dir=None, output_path=None
+        )
+        # when / then
+        self.assertIs(config.from_dict(settings).kv_cache, True)
+        for enabled in (False, True):
+            loaded = config.from_dict(dict(settings, kv_cache=enabled))
+            self.assertIs(asdict(loaded)["kv_cache"], enabled)
+        for invalid in ("true", "false", "static", "full", "off", None, 1, 0, [], {}):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "kv_cache"),
+            ):
+                config.from_dict(dict(settings, kv_cache=invalid))
+
+    def test_explicit_validation_checks_modified_settings(self) -> None:
+        # given
+        config = TransformerInverseDesignerTrainingConfiguration(None, None, None)
+        # when / then
+        config.kv_cache = "false"
+        with self.assertRaisesRegex(ValueError, "kv_cache"):
+            config.validate()
+        config.kv_cache = False
+        config.resume_checkpoint_dir = "resume"
+        config.load_checkpoint_dir = "initialize"
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            config.validate()
+
     def test_thickness_frequency_count_defaults_to_eight_and_round_trips(self) -> None:
         # given
         settings = dict(

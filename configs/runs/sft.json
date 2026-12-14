@@ -20,6 +20,7 @@
   "embedding_size": 32,
   "num_thickness_frequencies": 8,
   "position_embedding_type": "rope",
+  "kv_cache": true,
   "decoder_ff_hidden_dim": 64,
   "decoder_num_heads": 4,
   "num_decoder_blocks": 1,

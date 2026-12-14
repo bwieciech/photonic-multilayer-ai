@@ -597,7 +597,7 @@ class DPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             current_materials=current_materials,
         )
 
-        step_output = model.forward(
+        step_output = model(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,

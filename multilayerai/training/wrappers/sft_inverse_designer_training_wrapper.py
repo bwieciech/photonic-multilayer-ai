@@ -10,6 +10,10 @@ from numpy.typing import NDArray
 from torch.utils.data import DataLoader
 
 from multilayerai.model.abstract_inverse_designer import AbstractInverseDesigner
+from multilayerai.model.transformer.decode_cache import PositionDecoder
+from multilayerai.model.transformer.transformer_inverse_designer import (
+    TransformerInverseDesigner,
+)
 from multilayerai.training.wrappers.abstract_inverse_designer_training_wrapper import (
     AbstractInverseDesignerTrainingWrapper,
     EvaluationOutput,
@@ -329,7 +333,7 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             self._fill_dual_role_thicknesses(
                 model, rta_targets, current_materials, current_thicknesses, action_mask
             )
-        step_output = model.forward(
+        step_output = model(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
@@ -501,10 +505,28 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             [self._t_min_um, self._t_max_um], dtype=torch.float32
         )
         thickness_range_um = maximum_um - minimum_um
+        positions = dual_role_positions.any(dim=0).nonzero().flatten().tolist()
+        if not positions:
+            return
+        if (
+            isinstance(model, TransformerInverseDesigner)
+            and model.supports_position_decoding()
+        ):
+            self._fill_position_thicknesses(
+                model,
+                rta_targets,
+                current_materials,
+                current_thicknesses,
+                dual_role_positions,
+                positions,
+                minimum_um,
+                thickness_range_um,
+            )
+            return
         # A later prediction must see the thickness fed back for each earlier layer.
-        for position in dual_role_positions.any(dim=0).nonzero().flatten().tolist():
+        for position in positions:
             rows = dual_role_positions[:, position].nonzero().flatten()
-            prefix_output = model.forward(
+            prefix_output = model(
                 rta_targets=rta_targets[rows],
                 current_materials=current_materials[rows, :position],
                 current_thicknesses=current_thicknesses[rows, :position],
@@ -517,6 +539,36 @@ class SFTInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             predicted_thickness_um = minimum_um + normalized_mean * thickness_range_um
             current_thicknesses[rows, position] = predicted_thickness_um.to(
                 current_thicknesses.dtype
+            )
+
+    @staticmethod
+    def _fill_position_thicknesses(
+        model: TransformerInverseDesigner,
+        targets: torch.Tensor,
+        materials: torch.Tensor,
+        thicknesses: torch.Tensor,
+        dual_role: torch.Tensor,
+        positions: Sequence[int],
+        minimum: torch.Tensor,
+        span: torch.Tensor,
+    ) -> None:
+        decoder = PositionDecoder(model, targets, positions[-1])
+        # Only the cached path needs to advance through gaps between shared roles.
+        steps = range(1, positions[-1] + 1) if model.kv_cache else positions
+        for position in steps:
+            hidden = decoder.hidden(materials[:, :position], thicknesses[:, :position])
+            if position not in positions:
+                continue
+            predicted = model.thickness_output_head(hidden).view(
+                -1, model.num_tokens, 2
+            )
+            means, _ = model._map_thickness_head_outputs(predicted)
+            material = materials[:, position, None]
+            thickness = minimum + means.gather(1, material).squeeze(1) * span
+            thicknesses[:, position] = torch.where(
+                dual_role[:, position],
+                thickness.to(thicknesses.dtype),
+                thicknesses[:, position],
             )
 
     def _build_thickness_mask(self, target_materials: torch.Tensor) -> torch.Tensor:

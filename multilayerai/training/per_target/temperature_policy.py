@@ -7,6 +7,7 @@ from multilayerai.model.abstract_inverse_designer import (
     InverseDesignerDecodeOutput,
     InverseDesignerStepOutput,
 )
+from multilayerai.model.transformer.decode_cache import PositionDecoder
 from multilayerai.model.transformer.transformer_inverse_designer import (
     TransformerInverseDesigner,
 )
@@ -47,15 +48,31 @@ class TemperatureControlledTransformerInverseDesigner(TransformerInverseDesigner
             action_mask=action_mask,
             min_eos_step=min_eos_step,
         )
+        return self._apply_temperature(output)
+
+    _cache_compatible_forward = forward
+
+    def _position_predictions(
+        self,
+        decoder: PositionDecoder,
+        materials: torch.Tensor,
+        thicknesses: torch.Tensor,
+        min_eos_step: int,
+    ) -> InverseDesignerStepOutput:
+        output = super()._position_predictions(
+            decoder, materials, thicknesses, min_eos_step
+        )
+        return self._apply_temperature(output)
+
+    def _apply_temperature(
+        self, output: InverseDesignerStepOutput
+    ) -> InverseDesignerStepOutput:
         return InverseDesignerStepOutput(
             material_logits=output.material_logits / self._material_temperature,
             thickness_mu=output.thickness_mu,
             thickness_kappa=output.thickness_kappa,
             value=output.value,
-            batch_size=[
-                int(current_materials.shape[0]),
-                int(current_materials.shape[1]),
-            ],
+            batch_size=output.batch_size,
         )
 
     @torch.no_grad()

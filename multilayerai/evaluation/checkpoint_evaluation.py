@@ -116,6 +116,7 @@ def build_model_from_state(
         num_decoder_blocks=config.num_decoder_blocks,
         num_wavelengths=dataset.num_wavelengths,
         position_embedding_type=config.position_embedding_type,
+        kv_cache=config.kv_cache,
         is_fanformer=config.is_fanformer,
         fan_p_ratio=config.fan_p_ratio,
         rta_mean=torch.zeros(3),

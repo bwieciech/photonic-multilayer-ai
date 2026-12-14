@@ -61,6 +61,7 @@ class TestDesignTarget(unittest.TestCase):
             ):
                 raw = design_target(**options)
                 best = design_target(**options, polish_steps=4)
+        self.assertEqual(best["kv_cache"], True)
         self.assertGreater(best["valid_candidates"], 1)
         self.assertLessEqual(best["mae"], raw["mae"])
         self.assertLessEqual(best["mae"], best["raw_mae"])
@@ -86,6 +87,67 @@ class TestDesignTarget(unittest.TestCase):
         )[0]
         np.testing.assert_allclose(reconstructed, best["simulated_rta"], atol=1e-10)
         self.assertAlmostEqual(np.abs(reconstructed - target).mean(), best["mae"])
+
+    def test_invalid_sampling_and_polishing_options_are_rejected_before_loading(
+        self,
+    ) -> None:
+        # given / when / then
+        for settings, message in (
+            (dict(decode="invalid"), "decode must"),
+            (dict(num_samples=2), "positive sample count"),
+            (dict(polish_steps=-1), "Polish steps"),
+        ):
+            with (
+                self.subTest(settings=settings),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                design_target(Path(), Path(), Path(), Path(), **settings)
+
+    def test_missing_indices_and_empty_candidate_set_report_actionable_errors(
+        self,
+    ) -> None:
+        # given
+        dataset_path, indices_dir = map(Path, get_test_asset_paths())
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        checkpoint = Path(build_tiny_source_checkpoint(temporary.name))
+        with RTADataset(
+            str(dataset_path),
+            cache_data=False,
+            dataset_type=DatasetType.TRAIN,
+            mode=RTADatasetMode.TARGETS,
+        ) as dataset:
+            target = root / "target.csv"
+            np.savetxt(
+                target,
+                np.column_stack((dataset.wavelengths_um, dataset[0].target_rta)),
+                delimiter=",",
+                header="wavelength_um,R,T,A",
+                comments="",
+            )
+        # when / then
+        with (
+            patch.object(
+                RefractiveIndexInfoCsvParser,
+                "build_refractive_index_map",
+                return_value={},
+            ),
+            self.assertRaisesRegex(ValueError, "Missing refractive indices"),
+        ):
+            design_target(
+                root, dataset_path, indices_dir, target, checkpoint.name, device="cpu"
+            )
+        with (
+            patch(
+                "multilayerai.scripts.design_target.evaluate_decoded_candidates"
+            ) as evaluate,
+            self.assertRaisesRegex(ValueError, "No complete candidate"),
+        ):
+            evaluate.return_value.structures = ()
+            design_target(
+                root, dataset_path, indices_dir, target, checkpoint.name, device="cpu"
+            )
 
     def test_rejects_shifted_grid_and_nonconserving_spectrum(self):
         grid = np.array([3.0, 4.0])

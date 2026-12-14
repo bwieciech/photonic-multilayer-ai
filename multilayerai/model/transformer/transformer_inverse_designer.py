@@ -14,6 +14,7 @@ from multilayerai.configuration.transformer_architecture import (
     PositionEmbeddingType,
     TransformerNormStyle,
     resolve_transformer_norm_style,
+    validate_kv_cache,
 )
 from multilayerai.model.abstract_inverse_designer import (
     AbstractInverseDesigner,
@@ -27,7 +28,12 @@ from multilayerai.model.layers.positional_encoding import (
 )
 from multilayerai.model.transformer.blocks.decoder import DecoderBlock
 from multilayerai.model.transformer.blocks.encoder import EncoderBlock
+from multilayerai.model.transformer.decode_cache import (
+    PositionDecoder,
+    requires_full_prefix_forward,
+)
 from multilayerai.utils.inverse_designer_action_mask import (
+    build_inverse_designer_decode_step_action_mask,
     build_inverse_designer_action_mask,
     build_material_role_mask,
 )
@@ -92,9 +98,12 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         num_thickness_frequencies: int = DEFAULT_NUM_THICKNESS_FREQUENCIES,
         thin_film_indices: Optional[List[int]] = None,
         substrate_indices: Optional[List[int]] = None,
+        kv_cache: bool = True,
     ) -> None:
         super().__init__()
 
+        validate_kv_cache(kv_cache)
+        self.kv_cache = kv_cache
         self.num_tokens = num_tokens
         self.padding_token_idx = padding_token_idx
         self.start_of_structure_token_idx = start_of_structure_token_idx
@@ -242,8 +251,6 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
     ) -> InverseDesignerStepOutput:
         normalized_rta_targets = self._normalize_rta_targets(rta_targets)
         context = self._encode_rta_context(normalized_rta_targets)
-        batch_size, seq_len = current_materials.shape
-
         x = self.positional_encoder(
             self.layer_embedding(
                 current_materials, self._normalize_thicknesses(current_thicknesses)
@@ -254,9 +261,53 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         for decoder_block in self.decoder_blocks:
             x = decoder_block(x, context, padding_attn_mask)
 
-        material_logits = self._mask_material_logits(
-            self.material_output_head(x), current_materials, min_eos_step, action_mask
+        return self._predictions(x, current_materials, min_eos_step, action_mask)
+
+    _cache_compatible_forward = forward
+
+    def supports_position_decoding(self) -> bool:
+        validate_kv_cache(self.kv_cache)
+        return (
+            self.forward == self._cache_compatible_forward
+            and TransformerInverseDesigner.forward
+            is TransformerInverseDesigner._cache_compatible_forward
+            and self._mask_material_logits == self._cache_compatible_material_mask
+            and self._create_padding_mask == self._cache_compatible_padding_mask
+            and not requires_full_prefix_forward(self)
         )
+
+    def uses_kv_cache(self) -> bool:
+        return self.supports_position_decoding() and self.kv_cache
+
+    def _predictions(
+        self,
+        x: Tensor,
+        current_materials: Tensor,
+        min_eos_step: int,
+        action_mask: Optional[Tensor],
+        incremental: bool = False,
+    ) -> InverseDesignerStepOutput:
+        batch_size, seq_len = x.shape[:2]
+        logits = self.material_output_head(x)
+        if incremental:
+            allowed = build_inverse_designer_decode_step_action_mask(
+                current_materials.size(1) - 1,
+                current_materials[:, -1],
+                self.num_tokens,
+                self.padding_token_idx,
+                self.start_of_structure_token_idx,
+                self.end_of_structure_idx,
+                self.air_material_idx,
+                min_eos_step,
+                torch.bool,
+                thin_film_mask=self.thin_film_mask,
+                substrate_mask=self.substrate_mask,
+            )
+            material_logits = logits.masked_fill(~allowed[:, None], -torch.inf)
+        else:
+            material_logits = self._mask_material_logits(
+                logits, current_materials, min_eos_step, action_mask
+            )
 
         thick_raw = self.thickness_output_head(x).view(
             batch_size, seq_len, self.num_tokens, 2
@@ -296,6 +347,18 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
             allowed &= action_mask != 0
         return logits.masked_fill(~allowed, -torch.inf)
 
+    _cache_compatible_material_mask = _mask_material_logits
+
+    def _position_predictions(
+        self,
+        decoder: PositionDecoder,
+        materials: Tensor,
+        thicknesses: Tensor,
+        min_eos_step: int,
+    ) -> InverseDesignerStepOutput:
+        x = decoder.hidden(materials, thicknesses)
+        return self._predictions(x, materials, min_eos_step, None, incremental=True)
+
     @torch.no_grad()
     def decode(
         self,
@@ -312,8 +375,7 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
             num_samples = 1
         batch_size = int(rta_targets.shape[0])
         device = rta_targets.device
-        rta_targets_expanded = self._expand_targets(rta_targets, num_samples)
-        total_samples = int(rta_targets_expanded.shape[0])
+        total_samples = batch_size * num_samples
         (
             current_materials,
             current_thicknesses,
@@ -326,6 +388,12 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
             eos_positions,
             finished,
         ) = self._initialize_decode_buffers(total_samples, max_steps, device)
+        decoder = None
+        if self.supports_position_decoding():
+            if max_steps and total_samples:
+                decoder = PositionDecoder(self, rta_targets, max_steps)
+        else:
+            rta_targets = self._expand_targets(rta_targets, num_samples)
         for step_idx in range(max_steps):
             if finished.all():
                 break
@@ -339,7 +407,8 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
                 eos_mask,
                 active_mask,
             ) = self._decode_step_outputs(
-                rta_targets=rta_targets_expanded,
+                rta_targets=rta_targets,
+                decoder=decoder,
                 current_materials=current_materials,
                 current_thicknesses=current_thicknesses,
                 step_idx=step_idx,
@@ -469,13 +538,19 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
         greedy: bool,
         min_eos_step: int,
         finished: Tensor,
+        decoder: Optional[PositionDecoder] = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        step_output = self.forward(
-            rta_targets=rta_targets,
-            current_materials=current_materials,
-            current_thicknesses=current_thicknesses,
-            min_eos_step=min_eos_step,
-        )
+        if decoder is None:
+            step_output = self(
+                rta_targets=rta_targets,
+                current_materials=current_materials,
+                current_thicknesses=current_thicknesses,
+                min_eos_step=min_eos_step,
+            )
+        else:
+            step_output = self._position_predictions(
+                decoder, current_materials, current_thicknesses, min_eos_step
+            )
         step_logits = step_output.material_logits[:, -1, :]
         (
             sampled_materials,
@@ -826,6 +901,8 @@ class TransformerInverseDesigner(AbstractInverseDesigner):
             "batch pos_from pos_to -> batch num_heads pos_from pos_to",
             num_heads=self.decoder_num_heads,
         )
+
+    _cache_compatible_padding_mask = _create_padding_mask
 
     def _encode_rta_context_pre(self, rta_targets: Tensor) -> Tensor:
         if rta_targets.ndim != 3 or rta_targets.shape[-1] != 3:

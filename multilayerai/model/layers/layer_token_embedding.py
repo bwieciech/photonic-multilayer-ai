@@ -62,8 +62,10 @@ class LayerTokenEmbedding(nn.Module):
         pairs = torch.stack((phases.sin(), phases.cos()), dim=-1).flatten(-2)
         return torch.cat((scalar, pairs), dim=-1)
 
-    def layer_roles(self, materials: Tensor) -> Tensor:
-        positions = torch.arange(materials.size(1), device=materials.device)
+    def layer_roles(self, materials: Tensor, position_offset: int = 0) -> Tensor:
+        positions = (
+            torch.arange(materials.size(1), device=materials.device) + position_offset
+        )
         roles = torch.full_like(materials, LayerRole.LAYER)
         # Non-Air tokens share a causal embedding whether or not EOS follows.
         is_air = materials == self.air_material_idx
@@ -76,8 +78,18 @@ class LayerTokenEmbedding(nn.Module):
         )
         return roles.masked_fill(special, LayerRole.SPECIAL)
 
-    def forward(self, materials: Tensor, normalized_thicknesses: Tensor) -> Tensor:
-        roles = self.layer_roles(materials)
+    def forward(
+        self,
+        materials: Tensor,
+        normalized_thicknesses: Tensor,
+        *,
+        position_offset: int = 0,
+    ) -> Tensor:
+        roles = (
+            self.layer_roles(materials, position_offset)
+            if position_offset
+            else self.layer_roles(materials)
+        )
         has_thickness = roles == LayerRole.LAYER
         features = self.fourier_features(
             normalized_thicknesses.masked_fill(~has_thickness, 0.0)

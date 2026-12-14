@@ -323,26 +323,61 @@ class TestEpochProgress(unittest.TestCase):
             self.assertEqual(progress["global_step"], 4)
             self.assertEqual(progress["batches_completed_in_epoch"], 1)
             restarted = train_model(
-                replace(second_config, resume_checkpoint_dir=str(partial), num_epochs=2),
-                "resume-mid-epoch", logger,
+                replace(
+                    second_config, resume_checkpoint_dir=str(partial), num_epochs=2
+                ),
+                "resume-mid-epoch",
+                logger,
             )
             final = train_model(
                 replace(second_config, resume_checkpoint_dir=restarted),
-                "resume-complete-epoch", logger,
+                "resume-complete-epoch",
+                logger,
             )
 
             def entries(path):
                 return json.loads((Path(path) / "metrics.json").read_text())["entries"]
 
             self.assertEqual(entries(baseline), entries(restarted) + entries(final))
-            expected = load_checkpoint_file(str(Path(baseline) / CHECKPOINT_FILENAME), "cpu")
+            expected = load_checkpoint_file(
+                str(Path(baseline) / CHECKPOINT_FILENAME), "cpu"
+            )
             actual = load_checkpoint_file(str(Path(final) / CHECKPOINT_FILENAME), "cpu")
             self.assertEqual(actual["global_step"], 7)
-            torch.testing.assert_close(actual["model_state_dict"], expected["model_state_dict"], rtol=0, atol=0)
-            torch.testing.assert_close(actual["optimizer_state_dict"], expected["optimizer_state_dict"], rtol=0, atol=0)
+            torch.testing.assert_close(
+                actual["model_state_dict"], expected["model_state_dict"], rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                actual["optimizer_state_dict"],
+                expected["optimizer_state_dict"],
+                rtol=0,
+                atol=0,
+            )
 
 
 class TestCheckpointMaterialRoles(unittest.TestCase):
+    def test_resume_preserves_cache_policy_and_weights_only_takes_runtime_mode(
+        self,
+    ) -> None:
+        # given
+        saved = TransformerInverseDesignerTrainingConfiguration(
+            "source", "indices", "runs", kv_cache=True
+        )
+        runtime = replace(saved, kv_cache=False)
+        # when
+        resumed, _ = train_transformer_inverse_designer.apply_resume_overrides(
+            saved, runtime
+        )
+        loaded, overrides = (
+            train_transformer_inverse_designer.apply_load_checkpoint_overrides(
+                {}, saved, runtime
+            )
+        )
+        # then
+        self.assertEqual(resumed.kv_cache, True)
+        self.assertEqual(loaded.kv_cache, False)
+        self.assertEqual(overrides["kv_cache"], False)
+
     def test_resume_restores_both_roles_and_weight_loading_can_replace_either(
         self,
     ) -> None:

@@ -10,6 +10,7 @@ from multilayerai.configuration.transformer_architecture import (
     TransformerNormStyle,
     periodic_feature_count,
     resolve_transformer_norm_style,
+    validate_kv_cache,
     validate_num_thickness_frequencies,
     validate_position_embedding_type,
 )
@@ -112,6 +113,7 @@ class TransformerInverseDesignerTrainingConfiguration:
     position_embedding_type: PositionEmbeddingType = "rope"
     thin_film_materials: Optional[List[str]] = None
     substrate_materials: Optional[List[str]] = None
+    kv_cache: bool = True
 
     def resolve_material_role_indices(
         self, materials_to_indices: Mapping[str, int]
@@ -138,6 +140,7 @@ class TransformerInverseDesignerTrainingConfiguration:
         return cls(**{k: v for k, v in settings.items() if k not in retired_fields})
 
     def __post_init__(self) -> None:
+        validate_kv_cache(self.kv_cache)
         validate_position_embedding_type(self.position_embedding_type)
         validate_num_thickness_frequencies(self.num_thickness_frequencies)
         if not isinstance(self.evaluate_test_on_finish, bool):
@@ -207,6 +210,7 @@ class TransformerInverseDesignerTrainingConfiguration:
             periodic_feature_count(self.embedding_size, self.fan_p_ratio)
 
     def validate(self) -> None:
+        validate_kv_cache(self.kv_cache)
         validate_transformer_inverse_designer_encoder_decoder_configuration(self)
 
         if self.model_type != "transformer":

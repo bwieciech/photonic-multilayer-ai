@@ -76,6 +76,7 @@ def evaluate_checkpoint(
         "dataset_path": dataset_path,
         "split": split,
         "decode": decode,
+        "kv_cache": model.uses_kv_cache(),
         "seed": seed,
         "training_method": config.training_method,
         "is_fanformer": config.is_fanformer,

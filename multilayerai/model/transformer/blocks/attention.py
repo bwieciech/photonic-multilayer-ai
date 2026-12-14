@@ -52,15 +52,23 @@ class ResidualAttention(torch.nn.Module):
         context: Optional[torch.Tensor],
         attn_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        query = self.layer_norm(x) if self.transformer_norm_style == "pre" else x
-        if self.fourier_features is not None:
-            query = self.fourier_features(query)
-            if context is not None:
-                context = self.fourier_features(context)
-        key_value = query if context is None else context
-        x = x + self.mha(
+        query = self.query_input(x)
+        key_value = query if context is None else self.features(context)
+        attended = self.mha(
             query=query, key=key_value, value=key_value, attn_mask=attn_mask
         )
+        return self.residual(x, attended)
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fourier_features(x) if self.fourier_features is not None else x
+
+    def query_input(self, x: torch.Tensor) -> torch.Tensor:
+        return self.features(
+            self.layer_norm(x) if self.transformer_norm_style == "pre" else x
+        )
+
+    def residual(self, x: torch.Tensor, attended: torch.Tensor) -> torch.Tensor:
+        x = x + attended
         return self.layer_norm(x) if self.transformer_norm_style == "post" else x
 
 

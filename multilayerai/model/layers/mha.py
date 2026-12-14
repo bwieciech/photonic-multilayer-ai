@@ -87,6 +87,18 @@ class MultiheadAttention(nn.Module):
         value: Tensor,
         attn_mask: Optional[Tensor] = None,
     ) -> Tensor:
+        Q = self._project(query, self.W_Q, self.b_Q)
+        K = self._project(key, self.W_K, self.b_K)
+        if self.use_rotary_embeddings:
+            factors = rotary_position_factors(Q, max(Q.size(1), K.size(1)))
+            Q = apply_rotary_position_embedding(Q, factors)
+            K = apply_rotary_position_embedding(K, factors)
+        V = self._project(value, self.W_V, self.b_V)
+        return self.attend_projected(Q, K, V, attn_mask)
+
+    def attend_projected(
+        self, Q: Tensor, K: Tensor, V: Tensor, attn_mask: Optional[Tensor]
+    ) -> Tensor:
         legacy_all = bool(self.capture_head_tensors) and not (
             bool(getattr(self, "capture_value", False))
             or bool(getattr(self, "capture_attention_output", False))
@@ -110,13 +122,6 @@ class MultiheadAttention(nn.Module):
         if not bool(want_head_out_store):
             self.last_head_out = None
 
-        Q = self._project(query, self.W_Q, self.b_Q)
-        K = self._project(key, self.W_K, self.b_K)
-        if self.use_rotary_embeddings:
-            factors = rotary_position_factors(Q, max(Q.size(1), K.size(1)))
-            Q = apply_rotary_position_embedding(Q, factors)
-            K = apply_rotary_position_embedding(K, factors)
-        V = self._project(value, self.W_V, self.b_V)
         if self.value_override is not None:
             if self.value_override.shape != V.shape:
                 raise ValueError(

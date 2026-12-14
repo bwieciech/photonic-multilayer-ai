@@ -75,6 +75,7 @@ class TestInverseTrainingMaterialRoles(unittest.TestCase):
                         encoder_ff_hidden_dim=12,
                         activation="tanh",
                         position_embedding_type="learned_absolute",
+                        kv_cache=False,
                         num_thickness_frequencies=2,
                         is_fanformer=fanformer,
                         fan_p_ratio=0.375,
@@ -110,6 +111,9 @@ class TestInverseTrainingMaterialRoles(unittest.TestCase):
                         after = restored(*inputs)
 
                     # then
+                    self.assertEqual(saved.kv_cache, False)
+                    self.assertEqual(trained.uses_kv_cache(), False)
+                    self.assertEqual(restored.uses_kv_cache(), False)
                     self.assertEqual(
                         (saved.thin_film_materials, saved.substrate_materials),
                         (["Ge"], ["Si"]),

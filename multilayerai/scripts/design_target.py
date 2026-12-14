@@ -200,6 +200,7 @@ def design_target(
         "checkpoint": str(checkpoint_path),
         "seed": seed,
         "decode": decode,
+        "kv_cache": model.uses_kv_cache(),
         "num_samples": num_samples,
         "valid_candidates": evaluation.number_of_valid_structures,
         "polish_steps": polish_steps,

@@ -218,6 +218,7 @@ class TestFineTuningRuntime(unittest.TestCase):
             fan_p_ratio=0.37,
             num_thickness_frequencies=5,
             position_embedding_type="sinusoidal",
+            kv_cache=False,
             num_encoder_blocks=2,
             encoder_num_heads=2,
             encoder_ff_hidden_dim=48,
@@ -239,6 +240,13 @@ class TestFineTuningRuntime(unittest.TestCase):
 
         # then
         expected_constructor_fields = {
+            "num_tokens": dataset.num_tokens,
+            "embedding_size": 12,
+            "decoder_num_heads": 3,
+            "decoder_ff_hidden_dim": 36,
+            "num_decoder_blocks": 2,
+            "t_min_um": configuration.t_min_um,
+            "t_max_um": configuration.t_max_um,
             "num_wavelengths": dataset.num_wavelengths,
             "max_seq_len": configuration.max_seq_len,
             "thin_film_indices": [dataset.materials_to_indices["Ge"]],
@@ -254,12 +262,15 @@ class TestFineTuningRuntime(unittest.TestCase):
             "fan_p_ratio": 0.37,
             "num_thickness_frequencies": 5,
             "position_embedding_type": "sinusoidal",
+            "kv_cache": False,
             "num_encoder_blocks": 2,
             "encoder_num_heads": 2,
             "encoder_ff_hidden_dim": 48,
         }
         model_class_mock.assert_called_once()
         constructor_fields = model_class_mock.call_args.kwargs
+        torch.testing.assert_close(constructor_fields["rta_mean"], torch.zeros(3))
+        torch.testing.assert_close(constructor_fields["rta_std"], torch.ones(3))
         self.assertEqual(
             {name: constructor_fields[name] for name in expected_constructor_fields},
             expected_constructor_fields,

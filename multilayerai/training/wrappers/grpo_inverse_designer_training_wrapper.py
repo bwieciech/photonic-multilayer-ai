@@ -633,7 +633,7 @@ class GRPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper)
             current_materials=current_materials,
             dtype=torch.float32,
         )
-        step_output = model.forward(
+        step_output = model(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
@@ -666,14 +666,14 @@ class GRPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper)
             dtype=torch.float32,
         )
 
-        step_output = model.forward(
+        step_output = model(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,
             action_mask=action_mask,
         )
         with torch.no_grad():
-            ref_output = self._reference_model.forward(
+            ref_output = self._reference_model(
                 rta_targets=rta_targets,
                 current_materials=current_materials,
                 current_thicknesses=current_thicknesses,

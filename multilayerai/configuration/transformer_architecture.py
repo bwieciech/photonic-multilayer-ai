@@ -7,6 +7,11 @@ DEFAULT_FAN_P_RATIO = 0.25
 DEFAULT_NUM_THICKNESS_FREQUENCIES = 8
 
 
+def validate_kv_cache(kv_cache: bool) -> None:
+    if not isinstance(kv_cache, bool):
+        raise ValueError("kv_cache must be a boolean.")
+
+
 def validate_num_thickness_frequencies(num_thickness_frequencies: int) -> None:
     # The largest angular frequency, 2*pi*2**(K-1), must fit in float32.
     if (

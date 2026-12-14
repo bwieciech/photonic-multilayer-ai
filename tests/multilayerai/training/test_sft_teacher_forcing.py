@@ -135,6 +135,204 @@ class TestSFTTeacherForcing(unittest.TestCase):
         torch.testing.assert_close(logits[0, 4], logits[1, 4])
         self.assertTrue(logits[0, 4, END].isfinite())
 
+    def test_attention_replacement_is_used_for_feedback_and_the_loss_forward(
+        self,
+    ) -> None:
+        # given
+        model = build_transformer()
+        model.kv_cache = True
+        wrapper = self.build_wrapper(model, 0.50)
+        cross = model.decoder_blocks[0]._cross_attention.mha
+        # when
+        with patch.object(cross, "forward", wraps=cross.forward) as forward:
+            wrapper._compute_sft_loss(
+                model, self.targets, self.materials, self.thicknesses
+            )
+        # then
+        lengths = [call.kwargs["query"].size(1) for call in forward.call_args_list]
+        self.assertEqual(lengths, [2, 3, 4, 5, 6, 7])
+        self.assertEqual(model.uses_kv_cache(), True)
+
+    def test_cached_feedback_consumes_every_prefix_and_only_updates_shared_roles(
+        self,
+    ) -> None:
+        # given
+        model = build_transformer(t_max_um=0.30)
+        model.kv_cache = True
+        wrapper = self.build_wrapper(model, 0.30)
+        materials = torch.tensor(
+            [
+                [START, AIR, SHARED_A, FILM, SHARED_B, SHARED_A, SHARED_B, END],
+                [START, AIR, FILM, FILM, SHARED_B, END, PADDING, PADDING],
+            ]
+        )
+        thicknesses = torch.tensor(
+            [
+                [0, 0, 0.03, 0.17, 0.19, 0.09, 0, 0],
+                [0, 0, 0.04, 0.05, 0, 0, 0, 0],
+            ],
+            dtype=torch.float64,
+        )
+        targets = self.targets[[0, 2]]
+        prefix = materials[:, :-1]
+        mask = wrapper._build_action_mask(model, prefix, torch.bool)
+        inputs, _ = wrapper._sanitize_teacher_forcing_thicknesses(
+            prefix, thicknesses[:, :-1], materials[:, 1:], thicknesses[:, 1:]
+        )
+        expected = inputs.clone()
+        with torch.no_grad():
+            for position in (2, 4, 5, 6):
+                output = model(targets, prefix[:, :position], expected[:, :position])
+                for row in range(2):
+                    token = materials[row, position]
+                    if token in (SHARED_A, SHARED_B):
+                        expected[row, position] = model.t_min_um + output.thickness_mu[
+                            row, -1, token
+                        ] * (model.t_max_um - model.t_min_um)
+
+        # when
+        with (
+            torch.no_grad(),
+            patch.object(
+                model, "_encode_rta_context", wraps=model._encode_rta_context
+            ) as encode,
+        ):
+            wrapper._fill_dual_role_thicknesses(model, targets, prefix, inputs, mask)
+
+        # then
+        encode.assert_called_once()
+        torch.testing.assert_close(inputs, expected, rtol=0, atol=1e-7)
+        self.assertEqual(inputs.dtype, torch.float64)
+        self.assertEqual(inputs[0, 3], thicknesses[0, 3])
+        self.assertFalse(inputs.requires_grad)
+
+    def test_feedback_loss_and_gradients_are_identical_with_and_without_reuse(
+        self,
+    ) -> None:
+        # given
+        model = build_transformer(t_max_um=0.30)
+        wrapper = self.build_wrapper(model, 0.30)
+        materials = torch.tensor(
+            [
+                [START, AIR, SHARED_A, FILM, SHARED_B, SHARED_A, SHARED_B, END],
+                [START, AIR, FILM, FILM, SHARED_B, END, PADDING, PADDING],
+            ]
+        )
+        thicknesses = torch.tensor(
+            [
+                [0, 0, 0.03, 0.17, 0.19, 0.09, 0, 0],
+                [0, 0, 0.04, 0.05, 0, 0, 0, 0],
+            ],
+            dtype=torch.float64,
+        )
+        snapshots = []
+        # when
+        for enabled, encodings, tokens in ((True, 1, 6), (False, 4, 17)):
+            model.kv_cache = enabled
+            model.zero_grad(set_to_none=True)
+            with (
+                patch.object(
+                    model, "_normalize_thicknesses", wraps=model._normalize_thicknesses
+                ) as normalize,
+                patch.object(
+                    model, "_encode_rta_context", wraps=model._encode_rta_context
+                ) as encode,
+            ):
+                result = wrapper._compute_sft_loss(
+                    model, self.targets[[0, 2]], materials, thicknesses
+                )
+            result.loss.backward()
+            feedback = normalize.call_args.args[0]
+            self.assertEqual(encode.call_count, encodings + 1)
+            self.assertEqual(
+                [call.args[0].size(1) for call in normalize.call_args_list],
+                [1] * tokens + [7],
+            )
+            self.assertEqual(feedback.dtype, torch.float64)
+            self.assertFalse(feedback.requires_grad)
+            snapshots.append(
+                {
+                    "feedback": feedback,
+                    "loss": result.loss.detach(),
+                    **{
+                        name: param.grad
+                        for name, param in model.named_parameters()
+                        if param.grad is not None
+                    },
+                }
+            )
+        # then
+        self.assertIn("rta_encoder.W", snapshots[0])
+        self.assertEqual(snapshots[0].keys(), snapshots[1].keys())
+        for key, value in snapshots[0].items():
+            with self.subTest(field=key):
+                torch.testing.assert_close(
+                    value.contiguous().reshape(-1).view(torch.uint8),
+                    snapshots[1][key].contiguous().reshape(-1).view(torch.uint8),
+                )
+
+    def test_model_hooks_observe_feedback_and_loss_when_caching_is_requested(
+        self,
+    ) -> None:
+        # given
+        model = build_transformer()
+        wrapper = self.build_wrapper(model, 0.50)
+        lengths = []
+
+        def record(module, arguments, result):
+            lengths.append((torch.is_grad_enabled(), result.thickness_mu.size(1)))
+
+        # when
+        with model.register_forward_hook(record):
+            wrapper._compute_sft_loss(
+                model, self.targets, self.materials, self.thicknesses
+            )
+        # then
+        self.assertEqual(lengths, [(False, n) for n in range(2, 7)] + [(True, 7)])
+
+    def test_full_feedback_reproduces_greedy_state_and_keeps_loss_pass_differentiable(
+        self,
+    ) -> None:
+        # given
+        model = build_transformer(t_max_um=0.30)
+        model.kv_cache = True
+        wrapper = self.build_wrapper(model, 0.30)
+        materials = torch.tensor(
+            [[START, AIR, SHARED_A, SHARED_B, SHARED_A, SHARED_B, SHARED_A, END]]
+        )
+        thicknesses = torch.tensor([[0, 0, 0.12, 0.17, 0.09, 0.21, 0, 0]])
+        original = thicknesses.clone()
+        targets = self.targets[:1]
+        with patch.object(
+            model, "_sample_material_indices", side_effect=materials[:, 1:].unbind(1)
+        ):
+            decoded = model.decode(targets, True, 7, min_eos_step=4)
+
+        # when
+        with patch.object(
+            model, "_normalize_thicknesses", wraps=model._normalize_thicknesses
+        ) as normalize:
+            result = wrapper._compute_sft_loss(model, targets, materials, thicknesses)
+        result.loss.backward()
+
+        # then
+        feedback = normalize.call_args.args[0]
+        self.assertFalse(feedback.requires_grad)
+        self.assertEqual(
+            [call.args[0].size(1) for call in normalize.call_args_list], [1] * 6 + [7]
+        )
+        torch.testing.assert_close(
+            feedback[:, 2:], decoded.thicknesses_state[:, 0, 1:-1], rtol=0, atol=0
+        )
+        torch.testing.assert_close(thicknesses, original)
+        for parameter in (
+            model.rta_encoder.W,
+            model.thickness_output_head[-1].W,
+            model.decoder_blocks[0]._causal_self_attention.mha.W_V,
+        ):
+            self.assertTrue(parameter.grad.isfinite().all())
+            self.assertGreater(parameter.grad.abs().sum().item(), 0)
+
     def test_custom_bounds_match_greedy_feedback_and_stop_score_exactly(self) -> None:
         # given
         model = build_transformer(t_max_um=0.30)
@@ -144,8 +342,11 @@ class TestSFTTeacherForcing(unittest.TestCase):
         )
         thicknesses = torch.tensor([[0, 0, 0.12, 0.17, 0.09, 0.21, 0, 0]])
         actions = materials[:, 1:]
-        with patch.object(
-            model, "_sample_material_indices", side_effect=actions.unbind(1)
+        with (
+            patch.object(model, "forward", wraps=model.forward),
+            patch.object(
+                model, "_sample_material_indices", side_effect=actions.unbind(1)
+            ),
         ):
             decoded = model.decode(
                 self.targets[:1], greedy=True, max_steps=actions.size(1), min_eos_step=4

@@ -619,7 +619,7 @@ class PPOInverseDesignerTrainingWrapper(AbstractInverseDesignerTrainingWrapper):
             current_materials=current_materials,
             dtype=torch.float32,
         )
-        step_output = model.forward(
+        step_output = model(
             rta_targets=rta_targets,
             current_materials=current_materials,
             current_thicknesses=current_thicknesses,

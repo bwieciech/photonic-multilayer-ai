@@ -177,6 +177,28 @@ class TestInverseFinalEvaluation(unittest.TestCase):
             2.0,
         )
 
+    def test_finalizing_without_a_validation_winner_skips_missing_metrics_and_holdout(
+        self,
+    ) -> None:
+        # given
+        run = self.train(evaluate_test_on_finish=False, kv_cache=False)
+        checkpoint = torch.load(run / "checkpoint.pth", weights_only=True)
+        checkpoint["best_validation_reward"] = None
+        torch.save(checkpoint, run / "checkpoint.pth")
+        (run / "metrics.json").unlink()
+
+        # when
+        finished = self.train(resume_checkpoint_dir=str(run))
+
+        # then
+        self.assertTrue((finished / "checkpoint.pth").is_file())
+        self.assertFalse((finished / "metrics.json").exists())
+        self.assertFalse((finished / "test_metrics.json").exists())
+        self.assertEqual(
+            json.loads((finished / "configuration.json").read_text())["kv_cache"],
+            False,
+        )
+
     def test_deferred_test_can_finalize_completed_checkpoint_without_more_training(
         self,
     ) -> None:

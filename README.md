@@ -1,6 +1,9 @@
 # Photonic Multilayer AI
 
-[![Tests](https://github.com/bwieciech/photonic-multilayer-ai/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/bwieciech/photonic-multilayer-ai/actions/workflows/tests.yml)
+[![Tests][badge]][workflow]
+
+[badge]: https://github.com/bwieciech/photonic-multilayer-ai/actions/workflows/tests.yml/badge.svg?branch=master
+[workflow]: https://github.com/bwieciech/photonic-multilayer-ai/actions/workflows/tests.yml
 
 Given a target reflectance, transmittance, and absorptance (R/T/A) spectrum, the inverse designer proposes a sequence of
 materials and layer thicknesses. A transfer-matrix method (TMM) computes the spectrum of each proposed stack.
@@ -85,6 +88,27 @@ dataset exceeds available memory. PyTorch uses CUDA for training when available.
 multilayer-train --config-path configs/runs/sft.json
 ```
 
+#### Inverse designer KV cache
+
+The inverse designer uses a key/value (KV) cache by default. Set `"kv_cache": true` or `"kv_cache": false` in
+[sft.json](configs/runs/sft.json), or pass `kv_cache=True` or `kv_cache=False` to `TransformerInverseDesigner`.
+
+With caching enabled, each decoder block shares spectrum projections across candidates for the same target.
+It keeps separate self-attention keys and values for each candidate and processes one new layer position at a time.
+With caching disabled, the model recomputes the spectrum and every prefix position for each prediction.
+This slower setting is useful for checking the cache.
+
+Both settings use the same per-position operations so changing the switch preserves seeded results under deterministic
+execution with the same weights, inputs, batch layout, device and precision. The same rule applies to SFT when it feeds
+predicted thicknesses back for materials allowed as both films and substrates. The loss calculation still uses a
+full forward pass with gradients.
+
+Resume uses the saved setting. A weights-only run with `load_checkpoint_dir` uses the new run's setting.
+Evaluation and single-target design read `configuration.json` when present and otherwise use the checkpoint settings.
+Per-target fine-tuning uses the configuration stored in the source checkpoint. Attention interventions, forward hooks
+and custom model `forward` overrides use the ordinary full-prefix path with either setting. Cache tensors live only
+for the current decode or feedback pass and are never saved in checkpoints.
+
 #### Attention and feed-forward blocks
 
 The inverse designer and forward predictor use a standard Transformer by default. Set `"is_fanformer": true` in
@@ -97,7 +121,8 @@ features. A custom ratio can be at most 0.5 and must allocate at least one featu
 after rounding down.
 
 FANFormer uses pre-layer normalization and SwiGLU feed-forward blocks. The gate activation is always SiLU.
-The gate and value branches each have the configured feed-forward hidden width. [FANFormer architecture, Section 3](https://arxiv.org/pdf/2502.21309#page=4)
+The gate and value branches each have the configured feed-forward hidden width.
+[FANFormer architecture, Section 3](https://arxiv.org/pdf/2502.21309#page=4)
 
 In both architectures, `activation` sets the nonlinearity in the inverse designer's token projection and in both
 models' output heads. The standard Transformer's feed-forward blocks also use this setting.
@@ -262,22 +287,32 @@ multilayer-generate-targets --config-path configs/datasets/targets.json
 GRPO's `grpo_group_size` and DPO's `dpo_num_candidates` control how many proposals are scored per target.
 The `reward_mode` field accepts `l1`, `shape_aware`, or `band_contrast`. Use
 `resume_checkpoint_dir` to resume the same training method with optimizer state. Use `load_checkpoint_dir` for a fresh
-optimizer and a new objective. The [training configuration](multilayerai/configuration/transformer_inverse_designer_training_configuration.py)
+optimizer and a new objective. The
+[training configuration](multilayerai/configuration/transformer_inverse_designer_training_configuration.py)
 defines the available settings, defaults, and constraints.
 
 ## Other experiments
 
-| Task                                  | Entry point                                                                                                                                     |
-|---------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| Train the forward spectrum predictor  | `multilayer-train-predictor --config-path configs/runs/forward.json`                                                                            |
-| Fine-tune a checkpoint for one target | `multilayer-finetune --run-dir "$RUN_DIR" --dataset-path data/targets/dataset.hdf5 --target-index 0 --method grpo --output-dir runs/specialist` |
+Train the forward spectrum predictor
+
+```bash
+multilayer-train-predictor --config-path configs/runs/forward.json
+```
+
+Fine-tune a checkpoint for one target
+
+```bash
+multilayer-finetune --run-dir "$RUN_DIR" --dataset-path data/targets/dataset.hdf5 \
+    --target-index 0 --method grpo --output-dir runs/specialist
+```
 
 For single-target fine-tuning, `--target-split` and `--target-index` select the spectrum from the dataset.
 The forward predictor ignores padding when pooling layer representations.
 
 For Python experiments, [unpolarized_RT_vec](multilayerai/tmm_vectorized/tmm_vectorized.py) accepts stacks, wavelengths
 in µm, and angles of incidence in radians. The [differentiable TMM](multilayerai/tmm_vectorized/differentiable_tmm.py)
-supports gradients through thickness at normal incidence. [polish_thicknesses](multilayerai/evaluation/thickness_polishing.py)
+supports gradients through thickness at normal incidence.
+[polish_thicknesses](multilayerai/evaluation/thickness_polishing.py)
 refines a fixed material sequence against a supplied R/T/A spectrum.
 
 ## Data and provenance
@@ -327,9 +362,13 @@ format, with wavelengths in µm spanning the simulation grid. Use the same mater
 checkpoint and its evaluation dataset.
 
 Cite M. N. Polyanskiy, *Refractiveindex.info database of optical constants*, Scientific Data 11, 94 (2024), and the
-original publications listed in the source records for the materials you use. [Database and citation guidance](https://github.com/polyanskiy/refractiveindex.info-database) · [Data descriptor](https://doi.org/10.1038/s41597-023-02898-2) · [Download sources](multilayerai/scripts/download_refractive_indices.py)
+original publications listed in the source records for the materials you use.
+[Database and citation guidance](https://github.com/polyanskiy/refractiveindex.info-database) ·
+[Data descriptor](https://doi.org/10.1038/s41597-023-02898-2) ·
+[Download sources](multilayerai/scripts/download_refractive_indices.py)
 
-The vectorized solver builds on Steven Byrnes' transfer-matrix implementation. [tmm](https://github.com/sbyrnes321/tmm) ·
+The vectorized solver builds on Steven Byrnes' transfer-matrix implementation.
+[tmm](https://github.com/sbyrnes321/tmm) ·
 [Thin-film optics derivation](https://arxiv.org/abs/1603.02720)
 
 ## Development

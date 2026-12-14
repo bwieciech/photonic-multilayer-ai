@@ -72,13 +72,13 @@ def compute_policy_diagnostics(
     reference_model.eval()
     try:
         with torch.no_grad():
-            policy_output = model.forward(
+            policy_output = model(
                 rta_targets=target_batch,
                 current_materials=current_materials,
                 current_thicknesses=current_thicknesses,
                 action_mask=action_mask,
             )
-            reference_output = reference_model.forward(
+            reference_output = reference_model(
                 rta_targets=target_batch,
                 current_materials=current_materials,
                 current_thicknesses=current_thicknesses,

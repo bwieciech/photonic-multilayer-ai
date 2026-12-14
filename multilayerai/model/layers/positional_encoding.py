@@ -10,13 +10,15 @@ from multilayerai.configuration.transformer_architecture import (
 from multilayerai.model.layers.embedding import Embedding
 
 
-def add_absolute_positions(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
-    length = x.size(-2)
+def add_absolute_positions(
+    x: torch.Tensor, table: torch.Tensor, position_offset: int = 0
+) -> torch.Tensor:
+    length = position_offset + x.size(-2)
     if length > table.size(-2):
         raise ValueError(
             f"Sequence length {length} exceeds positional capacity {table.size(-2)}."
         )
-    return x + table[..., :length, :].to(x)
+    return x + table[..., position_offset:length, :].to(x)
 
 
 class LearnedAbsolutePositionalEncoding(Embedding):

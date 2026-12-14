@@ -578,6 +578,7 @@ def apply_load_checkpoint_overrides(
     )
     overrides = {
         "seed": int(runtime_config.seed),
+        "kv_cache": runtime_config.kv_cache,
         "cache_data": bool(runtime_config.cache_data),
         "train_batch_size": int(runtime_config.train_batch_size),
         "eval_batch_size": int(runtime_config.eval_batch_size),
@@ -942,6 +943,7 @@ def train_model(
         num_decoder_blocks=config.num_decoder_blocks,
         num_wavelengths=train_dataset.num_wavelengths,
         position_embedding_type=config.position_embedding_type,
+        kv_cache=config.kv_cache,
         is_fanformer=config.is_fanformer,
         fan_p_ratio=config.fan_p_ratio,
         rta_mean=rta_mean,
